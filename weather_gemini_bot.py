@@ -1183,6 +1183,7 @@ def collect_weather_intelligence(max_events: int = 0, budget_usd: float = 100.0)
             "url": f"https://polymarket.com/event/{ev.get('slug')}",
             "icao": icao,
             "timezone": meteo.get("timezone"),
+            "utc_offset_seconds": utc_offset_sec,
             "target_date": target_date,
             "local_today": local_today_str,
             "local_now": local_now.strftime("%Y-%m-%d %H:%M"),
@@ -1974,6 +1975,178 @@ def call_gemini_analyzer(
             continue
 
     print(f"[warn] Gagal memanggil Gemini API ({model}): {last_err}", file=sys.stderr)
+    return {"error": last_err, "model_used": model}
+
+
+def refresh_single_icao_metar_summary(
+    icao: str,
+    target_date: str,
+    unit: str = "C",
+    utc_offset_sec: int = 0,
+) -> Optional[Dict[str, Any]]:
+    """
+    Tarik METAR terbaru HANYA untuk 1 bandara ICAO (<0.5 detik) untuk Audit Darurat SL Watchdog 30d.
+    Mematuhi aturan resolusi resmi Polymarket (SPECI diabaikan, T-group 0.1°C, pembulatan half-up, zona waktu lokal).
+    """
+    ic = (icao or "").strip().upper()
+    if not ic or ic == "-" or not target_date:
+        return None
+    metar_map = fetch_metar_batch([ic])
+    obs_raw = metar_map.get(ic) or []
+    if not obs_raw:
+        return None
+
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    local_tz = dt.timezone(dt.timedelta(seconds=int(utc_offset_sec or 0)))
+    local_now = now_utc.astimezone(local_tz)
+    u = "F" if str(unit or "C").upper() == "F" else "C"
+
+    day_temps: List[Tuple[str, float, str, bool]] = []
+    recent_temps: List[Tuple[dt.datetime, float, bool, str]] = []
+    for ob in obs_raw:
+        rt = ob.get("reportTime")
+        if not rt:
+            continue
+        try:
+            ob_utc = dt.datetime.fromisoformat(rt.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        raw_ob_txt = (ob.get("rawOb") or "").strip()
+        temp_c, has_t = parse_metar_temp_c(raw_ob_txt, ob.get("temp"))
+        if temp_c is None:
+            continue
+        temp_u = c_to_unit(temp_c, u)
+        ob_local = ob_utc.astimezone(local_tz)
+        recent_temps.append((ob_local, temp_u, has_t, raw_ob_txt))
+        if ob_local.strftime("%Y-%m-%d") == target_date:
+            day_temps.append((ob_local.strftime("%H:%M"), temp_u, raw_ob_txt, has_t))
+
+    if not recent_temps:
+        return None
+    recent_temps.sort(key=lambda z: z[0], reverse=True)
+    latest_dt = recent_temps[0][0]
+    latest_temp = recent_temps[0][1]
+    metar_age_min = round((local_now - latest_dt).total_seconds() / 60.0, 1)
+
+    trend_3h = None
+    if len(recent_temps) >= 2:
+        target_prev_dt = latest_dt - dt.timedelta(hours=3)
+        best_prev = None
+        best_diff_sec = 1e12
+        for ob_t, ob_v, _, _ in recent_temps[1:]:
+            elapsed_h = (latest_dt - ob_t).total_seconds() / 3600.0
+            if 1.5 <= elapsed_h <= 4.5:
+                diff_s = abs((ob_t - target_prev_dt).total_seconds())
+                if diff_s < best_diff_sec:
+                    best_diff_sec = diff_s
+                    best_prev = ob_v
+        if best_prev is not None:
+            trend_3h = round(latest_temp - best_prev, 1)
+
+    obs_max = max((v for _, v, _, _ in day_temps), default=None)
+    obs_min = min((v for _, v, _, _ in day_temps), default=None)
+    return {
+        "icao": ic,
+        "local_now": local_now.strftime("%Y-%m-%d %H:%M"),
+        "metar_obs_max": round(obs_max, 1) if obs_max is not None else None,
+        "metar_obs_min": round(obs_min, 1) if obs_min is not None else None,
+        "metar_obs_max_rounded": polymarket_round_half_up(obs_max) if obs_max is not None else None,
+        "metar_obs_min_rounded": polymarket_round_half_up(obs_min) if obs_min is not None else None,
+        "latest_temp": round(latest_temp, 1),
+        "metar_age_min": metar_age_min,
+        "trend_3h": trend_3h,
+        "metar_raw_last3": [raw_s[:140] for _, _, _, raw_s in recent_temps[:3] if raw_s],
+        "metar_count_today": len(day_temps),
+    }
+
+
+def call_gemini_emergency_sl_audit(
+    pos_enriched: Dict[str, Any],
+    account_summary: Dict[str, Any],
+    model: str = "gemini-4-carbon",
+    drop_reason: str = "",
+) -> Optional[Dict[str, Any]]:
+    """
+    Audit DARURAT khusus 1 posisi (Watchdog 30 detik, selesai ~6-12 detik):
+    Hanya boleh memutuskan `HOLD` atau `STOP_LOSS` berdasarkan METAR terbaru + prakiraan 3 model
+    + orderbook Bid/Ask. Hasil tetap wajib melewati Risk Firewall `validate_position_actions`.
+    """
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return None
+
+    payload = {
+        "alert_trigger": drop_reason or "Penurunan tajam harga best_bid >= 6¢",
+        "account_summary": account_summary,
+        "target_position": pos_enriched,
+    }
+    prompt = (
+        "Kamu adalah Chief Risk Officer & Meteorological Emergency Auditor untuk Polymarket Weather.\n"
+        "WATCHDOG 30 DETIK mendeteksi penurunan tajam `best_bid` pada 1 posisi aktif di bawah ini.\n"
+        "Tugasmu CEPAT & OBJEKTIF: periksa `target_position.weather_live` (METAR resmi terbaru, tren 3 jam, "
+        "worst-case 3 model ECMWF/GFS, sisa jam, sunset, arah angin/awan/tekanan) vs harga `best_bid` & `avg_price`.\n"
+        "Pilih HANYA SALAH SATU keputusan:\n"
+        "  - `STOP_LOSS`: HANYA jika ada ANCAMAN METEOROLOGI NYATA (suhu METAR aktual atau 3 model berbalik mengancam bracket!) "
+        "DAN posisi sedang rugi (`best_bid < avg_price`) DAN `is_math_lock_won` adalah false.\n"
+        "  - `HOLD`: Jika penurunan harga hanya noise / orderbook tipis sementara data METAR & 3 model masih aman, "
+        "ATAU posisi sudah `is_math_lock_won: true`.\n"
+        "JANGAN pernah menyarankan `TAKE_PROFIT` atau `ADD_POSITION` di audit darurat ini.\n\n"
+        "Jawab HANYA dalam JSON ketat:\n"
+        "{\n"
+        '  "summary_id": "ringkasan 1-2 kalimat keputusan darurat",\n'
+        '  "position_actions": [\n'
+        "    {\n"
+        '      "asset_id": "persis sama dengan target_position.asset_id",\n'
+        '      "title": "persis sama dengan target_position.title",\n'
+        '      "outcome": "persis sama dengan target_position.outcome",\n'
+        '      "action": "HOLD | STOP_LOSS",\n'
+        '      "urgency": "HIGH | LOW",\n'
+        '      "win_probability_pct": 50.0,\n'
+        '      "reasoning_id": "alasan berbasis rawOb METAR terbaru, suhu aktual vs batas bracket, dan sisa jam"\n'
+        "    }\n"
+        "  ]\n"
+        "}\n\n"
+        f"DATA DARURAT 1 POSISI:\n{json.dumps(payload, ensure_ascii=False)}"
+    )
+
+    body = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.0,
+            "responseMimeType": "application/json",
+        },
+    }
+    models_to_try = list(dict.fromkeys([
+        model, "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-3.5-flash-lite"
+    ]))
+    last_err = ""
+    for m_name in models_to_try:
+        url = f"{GEMINI_API_BASE}/{m_name}:generateContent"
+        try:
+            resp = http_json(url, payload=body, timeout=30, extra_headers={"x-goog-api-key": api_key})
+            text = resp["candidates"][0]["content"]["parts"][0]["text"]
+            parsed = json.loads(text)
+            # Paksa hanya HOLD atau STOP_LOSS pada audit darurat ini
+            for ra in (parsed.get("position_actions") or []):
+                if str(ra.get("action") or "").upper() not in ("HOLD", "STOP_LOSS"):
+                    ra["action"] = "HOLD"
+            parsed["model_used"] = m_name
+            fake_ctx = {
+                "total_bankroll_usd": float(account_summary.get("total_equity_usd") or 100.0),
+                "active_positions": [pos_enriched],
+            }
+            parsed = validate_position_actions(parsed, fake_ctx, {"budget_usd": fake_ctx["total_bankroll_usd"]}, min_win_prob_pct=98.5)
+            return parsed
+        except urllib.error.HTTPError as exc:
+            last_err = f"HTTP {exc.code}"
+            if exc.code in (404, 429, 500, 503):
+                continue
+            break
+        except Exception as exc:
+            last_err = str(exc)
+            continue
+
+    print(f"[warn] Gagal Audit SL Darurat Gemini ({model}): {last_err}", file=sys.stderr)
     return {"error": last_err, "model_used": model}
 
 

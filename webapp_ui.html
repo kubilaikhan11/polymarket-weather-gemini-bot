@@ -216,6 +216,7 @@
         <div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:6px">
           <span id="pill-mode" class="pill paper">MODE: PAPER</span>
           <span id="pill-daemon" class="pill">DAEMON: ...</span>
+          <span id="pill-watchdog" class="pill">WATCHDOG 30d: ...</span>
           <span id="pill-wallet" class="pill">WALLET: ...</span>
           <span id="pill-geo" class="pill">GEO: ...</span>
         </div>
@@ -584,6 +585,7 @@
               <option value="FIREWALL">FIREWALL</option>
               <option value="DECISION">DECISION</option>
               <option value="ORDER">ORDER</option>
+              <option value="WATCHDOG">WATCHDOG (30d TP/SL)</option>
               <option value="WALLET">WALLET</option>
               <option value="CONFIG">CONFIG</option>
               <option value="SYSTEM">SYSTEM</option>
@@ -952,14 +954,33 @@
       pGeo.textContent = `GEO: ${g.country || "?"}${g.blocked ? " (BLOCKED)" : " (OK)"}`;
       pGeo.className = "pill " + (g.blocked ? "live" : "ok-pill");
 
+      const wd = st.watchdog || {};
+      const pWd = document.getElementById("pill-watchdog");
+      if (pWd) {
+        const wdInt = wd.interval_sec || 30;
+        if (wd.active) {
+          pWd.textContent = `WATCHDOG ${wdInt}d: AKTIF (${wd.monitored_positions || 0} pos)`;
+          pWd.className = "pill ok-pill";
+        } else if (wd.alive && !isLive) {
+          pWd.textContent = `WATCHDOG ${wdInt}d: STANDBY (PAPER)`;
+          pWd.className = "pill paper";
+        } else {
+          pWd.textContent = `WATCHDOG ${wdInt}d: PAUSED`;
+          pWd.className = "pill";
+        }
+      }
+
       const pStore = st.persistence || {};
       const gcsTxt = pStore.gcs_enabled
         ? (pStore.last_error ? ` · GCS Warn: ${pStore.last_error}` : ` · State Permanen GCS${pStore.last_sync_wib ? " (" + pStore.last_sync_wib.slice(11, 19) + ")" : " Aktif"}`)
         : "";
+      const wdSubTxt = wd.active
+        ? ` · Watchdog ${wd.interval_sec || 30}d (TP >= $${fmt(wd.tp_bid_threshold || 0.988, 3)} / SL -${fmt((wd.sl_drop_cents || 0.06) * 100, 0)}¢ · cek #${wd.checks_count || 0}${wd.last_event ? " · " + wd.last_event : ""})`
+        : "";
       document.getElementById("bot-subline").textContent =
         w.last_error
           ? `Catatan Wallet: ${w.last_error}`
-          : `Server 24/7 berjalan independen · Terakhir tick: ${st.last_tick_wib || "menunggu boot..."}${gcsTxt}`;
+          : `Server 24/7 berjalan independen · Terakhir tick: ${st.last_tick_wib || "menunggu boot..."}${wdSubTxt}${gcsTxt}`;
 
       const pvTxt = (w.portfolio_value != null && Number(w.portfolio_value) > 0) ? ` · Posisi $${fmt(w.portfolio_value, 2)}` : "";
       const isComp = cfg.auto_compounding !== false;

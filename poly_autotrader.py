@@ -68,7 +68,8 @@ def round_to_tick(price: float, tick: float = 0.01) -> float:
         tick = 0.01
     decimals = max(0, int(round(-math.log10(tick))))
     val = round(math.floor((price / tick) + 1e-9) * tick, decimals)
-    return max(tick, min(0.99, val))
+    max_px = round(1.0 - tick, decimals)
+    return max(tick, min(max_px, val))
 
 
 def _parse_usdc_amount(raw: Any) -> float:
@@ -956,9 +957,11 @@ class WeatherAutoTrader:
     ) -> None:
         self._lock = threading.RLock()
         self._tick_lock = threading.Lock()
+        self._watchdog_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._watchdog_thread: Optional[threading.Thread] = None
         self._on_scan_complete = on_scan_complete
         self.state_file = state_file
         self._gcs_store = _GcsStateStore()
@@ -984,6 +987,11 @@ class WeatherAutoTrader:
             "max_daily_trades": int(os.environ.get("BOT_MAX_DAILY_TRADES", "0")),  # 0 = Tanpa Batas (Unlimited)
             "order_ttl_sec": 900,  # 15 menit auto-cancel order menggantung
             "position_cooldown_sec": 900,  # 15 menit anti-churning untuk TP/ADD (SL darurat melewati cooldown)
+            "watchdog_enabled": True,  # Fast Position Watchdog 30 detik (Instant TP >= $0.988 & Emergency SL drop >= 6¢)
+            "watchdog_interval_sec": max(15, min(120, int(os.environ.get("BOT_WATCHDOG_INTERVAL_SEC", "30")))),
+            "watchdog_tp_bid_threshold": max(0.95, min(0.998, float(os.environ.get("BOT_WATCHDOG_TP_BID", "0.988")))),
+            "watchdog_sl_drop_cents": max(0.03, min(0.25, float(os.environ.get("BOT_WATCHDOG_SL_DROP", "0.06")))),
+            "watchdog_sl_throttle_sec": max(60, min(900, int(os.environ.get("BOT_WATCHDOG_SL_THROTTLE_SEC", "180")))),
             "kill_switch": False,
         }
 
@@ -993,8 +1001,19 @@ class WeatherAutoTrader:
         self.purchased_keys_by_day: Dict[str, List[str]] = {}
         self.purchased_tokens_by_day: Dict[str, List[str]] = {}
         self.position_action_cooldowns: Dict[str, float] = {}
+        self._recent_closed_sell_ts: Dict[str, float] = {}
         self._last_pos_audit_ts: float = 0.0
         self._last_pos_prices: Dict[str, float] = {}
+        self._watchdog_peak_bid: Dict[str, float] = {}
+        self._watchdog_sl_audit_ts: Dict[str, float] = {}
+        self._watchdog_sl_audit_bid: Dict[str, float] = {}
+        self._watchdog_checks: int = 0
+        self._watchdog_monitored_count: int = 0
+        self._watchdog_last_check_wib: Optional[str] = None
+        self._watchdog_tp_count: int = 0
+        self._watchdog_sl_audits: int = 0
+        self._watchdog_sl_execs: int = 0
+        self._watchdog_last_event: Optional[str] = None
         self.logs: List[Dict[str, Any]] = []
         self._log_seq: int = 0
         self.audit_log_file: str = os.environ.get("BOT_AUDIT_LOG_FILE", "/tmp/poly_audit_logs.jsonl")
@@ -1403,12 +1422,31 @@ class WeatherAutoTrader:
             self.purchased_tokens_by_day = {d: self.purchased_tokens_by_day[d] for d in cutoff_days}
 
     def start_daemon(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
         self._stop_event.clear()
-        self._thread = threading.Thread(target=self._daemon_loop, name="PolyWeather24x7Daemon", daemon=True)
-        self._thread.start()
-        self._log("INFO", f"Daemon Auto-Trader 24/7 dimulai (Mode: {self.config['mode'].upper()}, Interval: {self.config['scan_interval_sec']}d).")
+        started_main = False
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(target=self._daemon_loop, name="PolyWeather24x7Daemon", daemon=True)
+            self._thread.start()
+            started_main = True
+        started_wd = False
+        if self._watchdog_thread is None or not self._watchdog_thread.is_alive():
+            self._watchdog_thread = threading.Thread(
+                target=self._position_watchdog_loop,
+                name="PolyFastPositionWatchdog",
+                daemon=True,
+            )
+            self._watchdog_thread.start()
+            started_wd = True
+        if started_main or started_wd:
+            wd_int = int(self.config.get("watchdog_interval_sec") or 30)
+            wd_tp = float(self.config.get("watchdog_tp_bid_threshold") or 0.988)
+            wd_sl = float(self.config.get("watchdog_sl_drop_cents") or 0.06) * 100.0
+            self._log(
+                "INFO",
+                f"Daemon Auto-Trader 24/7 dimulai (Mode: {self.config['mode'].upper()}, Scan: {self.config['scan_interval_sec']}d, "
+                f"Watchdog Posisi: {wd_int}d · Instant TP >= ${wd_tp:.3f} · Audit SL Darurat >= {wd_sl:.0f}¢).",
+                category="SYSTEM",
+            )
 
     def stop_daemon(self) -> None:
         self._stop_event.set()
@@ -1436,6 +1474,436 @@ class WeatherAutoTrader:
             self.next_tick_epoch = time.time() + interval
             self._wake_event.clear()
             self._wake_event.wait(timeout=interval)
+
+    def _position_watchdog_loop(self) -> None:
+        """
+        Loop Watchdog Posisi Cepat (setiap 30 detik):
+        - Hanya berjalan aktif di Mode LIVE + Auto ON + Auto TP/SL ON + ada posisi aktif.
+        - 0 beban Open-Meteo / Gamma saat normal; hanya cek orderbook CLOB posisi aktif (<0.5s).
+        """
+        if self._stop_event.wait(12.0):
+            return
+        while not self._stop_event.is_set():
+            wd_interval = max(15, min(120, int(self.config.get("watchdog_interval_sec") or 30)))
+            try:
+                self.run_watchdog_sweep()
+            except Exception as exc:
+                self._log("ERROR", f"Error Fast Position Watchdog 30d: {exc}", category="WATCHDOG")
+            if self._stop_event.wait(float(wd_interval)):
+                break
+
+    def run_watchdog_sweep(self) -> Dict[str, Any]:
+        """
+        1 sapuan Watchdog Posisi Cepat (30 detik):
+          - Jalur A (Instant Auto-TP, 0 detik tunggu Gemini):
+            Jika posisi LIVE profit (`best_bid > avg_price`) DAN `best_bid >= $0.988` dengan likuiditas bid nyata,
+            langsung jual 100% Limit Instant agar profit terkunci dan saldo segera bebas untuk kota berikutnya.
+          - Jalur B (Emergency SL Audit, ~10 detik khusus 1 kota):
+            Jika `best_bid` jatuh >= 6¢ (dari `avg_price` atau `peak_bid`) dan sedang rugi (`best_bid < avg_price`,
+            `best_bid >= $0.03`, bukan Math-Lock menang), tarik METAR terbaru khusus 1 bandara ICAO tersebut (<0.5s)
+            lalu audit darurat 1 posisi lewat Gemini 4 + Risk Firewall; jika cuaca terbukti berbalik, eksekusi SL segera!
+        """
+        if not self._watchdog_lock.acquire(blocking=False):
+            return {"ok": False, "skipped": True, "reason": "Watchdog sedang berjalan."}
+
+        try:
+            with self._lock:
+                if not self.config.get("watchdog_enabled", True):
+                    return {"ok": True, "skipped": True, "reason": "Watchdog dinonaktifkan."}
+                if self.config.get("kill_switch") or not self.config.get("auto_enabled"):
+                    return {"ok": True, "skipped": True, "reason": "Auto-trade sedang jeda / Kill Switch aktif."}
+                if not self.config.get("auto_manage_positions", True):
+                    return {"ok": True, "skipped": True, "reason": "Auto TP/SL/Add sedang OFF."}
+                if self.config.get("mode", "paper") != "live":
+                    return {"ok": True, "skipped": True, "reason": "Mode PAPER — Watchdog standby."}
+                if not self.live_client.connected or self.geoblock.get("blocked"):
+                    return {"ok": True, "skipped": True, "reason": "Wallet LIVE belum siap / geo-blocked."}
+
+                tp_thresh = max(0.95, min(0.998, float(self.config.get("watchdog_tp_bid_threshold") or 0.988)))
+                sl_drop = max(0.03, min(0.25, float(self.config.get("watchdog_sl_drop_cents") or 0.06)))
+                sl_throttle = max(60, min(900, int(self.config.get("watchdog_sl_throttle_sec") or 180)))
+                cooldown = int(self.config.get("position_cooldown_sec") or 900)
+                model = str(self.config.get("model") or "gemini-4-carbon")
+                cached_ds = self.last_dataset_result
+
+            port = self.get_portfolio(force=False)
+            raw_positions = list(port.get("active_positions") or [])
+            monitored = [
+                p for p in raw_positions
+                if p.get("asset_id")
+                and not bool(p.get("redeemable"))
+                and float(p.get("current_size") or 0.0) >= 1.0
+                and float(p.get("avg_price") or 0.0) > 0.0
+            ]
+            now_ts = time.time()
+            active_aids = [str(p["asset_id"]) for p in monitored]
+            active_aid_set = set(active_aids)
+
+            with self._lock:
+                self._watchdog_checks += 1
+                self._watchdog_monitored_count = len(monitored)
+                self._watchdog_last_check_wib = _wib_now_str()
+                # Bersihkan tracking untuk posisi yang sudah tutup
+                for k in list(self._watchdog_peak_bid.keys()):
+                    if k not in active_aid_set:
+                        self._watchdog_peak_bid.pop(k, None)
+                for k in list(self._watchdog_sl_audit_ts.keys()):
+                    if k not in active_aid_set:
+                        self._watchdog_sl_audit_ts.pop(k, None)
+                        self._watchdog_sl_audit_bid.pop(k, None)
+
+            if not monitored:
+                return {"ok": True, "monitored": 0, "tp_executed": 0, "sl_audits": 0, "sl_executed": 0}
+
+            # Tarik orderbook CLOB HANYA untuk token posisi aktif (< 0.5 detik)
+            books = wb.fetch_clob_books(active_aids)
+
+            # Indeks metadata cuaca & bracket dari hasil scan 5 menit terakhir (0 panggilan Gamma/Open-Meteo)
+            ev_by_token: Dict[str, Tuple[Dict[str, Any], Dict[str, Any], str]] = {}
+            if isinstance(cached_ds, dict):
+                for ev in (cached_ds.get("events") or []):
+                    for b in (ev.get("brackets") or []):
+                        if b.get("yes_token_id"):
+                            ev_by_token[str(b["yes_token_id"])] = (ev, b, "yes")
+                        if b.get("no_token_id"):
+                            ev_by_token[str(b["no_token_id"])] = (ev, b, "no")
+
+            tp_exec_cnt = 0
+            sl_audit_cnt = 0
+            sl_exec_cnt = 0
+            pnl_sum = port.get("pnl_summary") or {}
+            gemini_enabled = bool(os.environ.get("GEMINI_API_KEY", "").strip())
+
+            for p in monitored:
+                aid = str(p["asset_id"])
+                title = str(p.get("title") or "Unknown Position")
+                outcome = str(p.get("outcome") or "-")
+                cur_size = float(p.get("current_size") or 0.0)
+                avg_px = float(p.get("avg_price") or 0.0)
+                cur_cost = float(p.get("cost_usd") or round(cur_size * avg_px, 2))
+
+                bk = books.get(aid)
+                if not isinstance(bk, dict):
+                    continue
+                bids_raw = bk.get("bids") or []
+                asks_raw = bk.get("asks") or []
+                bid_levels = sorted(
+                    [(float(x["price"]), float(x["size"])) for x in bids_raw if float(x.get("price") or 0) > 0 and float(x.get("size") or 0) > 0],
+                    key=lambda z: z[0],
+                    reverse=True,
+                )
+                ask_levels = sorted(
+                    [(float(x["price"]), float(x["size"])) for x in asks_raw if float(x.get("price") or 0) > 0 and float(x.get("size") or 0) > 0],
+                    key=lambda z: z[0],
+                )
+                if not bid_levels:
+                    continue
+
+                best_bid = bid_levels[0][0]
+                best_ask = ask_levels[0][0] if ask_levels else float(p.get("current_price") or best_bid)
+                spread = round(max(0.0, best_ask - best_bid), 4)
+                bid_depth_5c = round(sum(px * sz for px, sz in bid_levels if px >= best_bid - 0.05 - 1e-9), 2)
+                tp_floor = max(0.985, tp_thresh - 0.003)
+                bid_depth_tp = round(sum(px * sz for px, sz in bid_levels if px >= tp_floor - 1e-9), 2)
+
+                ev_info = ev_by_token.get(aid)
+                cached_ev = ev_info[0] if ev_info else None
+                cached_br = ev_info[1] if ev_info else None
+                cached_pfx = ev_info[2] if ev_info else ("no" if outcome.strip().lower() == "no" else "yes")
+
+                # Baca tick_size aktual langsung dari CLOB book (penting saat harga >= $0.96 karena tick bisa 0.001!)
+                tick_sz = float((cached_br or {}).get("tick_size") or 0.01)
+                if bk.get("tick_size") is not None:
+                    try:
+                        bt = float(bk["tick_size"])
+                        if 0.001 <= bt <= 0.05:
+                            tick_sz = bt
+                    except (TypeError, ValueError):
+                        pass
+                neg_risk = bool(bk.get("neg_risk")) if bk.get("neg_risk") is not None else bool((cached_br or {}).get("neg_risk", True))
+                icao = str((cached_ev or {}).get("icao") or "-")
+
+                # Perbarui peak bid untuk deteksi penurunan mendadak
+                with self._lock:
+                    prev_peak = self._watchdog_peak_bid.get(aid)
+                    peak_bid = max(prev_peak if prev_peak is not None else max(avg_px, best_bid), best_bid)
+                    self._watchdog_peak_bid[aid] = peak_bid
+                    last_act_ts = float(self.position_action_cooldowns.get(aid) or 0.0)
+                    last_sell_ts = float(self._recent_closed_sell_ts.get(aid) or 0.0)
+                    last_sl_audit_ts = float(self._watchdog_sl_audit_ts.get(aid) or 0.0)
+                    last_sl_audit_bid = self._watchdog_sl_audit_bid.get(aid)
+
+                # Jangan lakukan aksi apa pun jika baru saja eksekusi SELL < 90 detik lalu
+                if (now_ts - last_sell_ts) < 90.0:
+                    continue
+
+                # ================= JALUR A: INSTANT AUTO-TP (0 DETIK TUNGGU GEMINI) =================
+                min_tp_liq = min(2.0, round(cur_size * best_bid * 0.25, 2))
+                if (
+                    best_bid >= tp_thresh
+                    and best_bid > avg_px
+                    and bid_depth_tp >= min_tp_liq
+                    and (now_ts - last_act_ts) >= cooldown
+                ):
+                    est_realized = round((best_bid - avg_px) * cur_size, 2)
+                    tp_act = {
+                        "asset_id": aid,
+                        "title": title,
+                        "outcome": outcome,
+                        "url": p.get("url") or "",
+                        "icao": icao,
+                        "action": "TAKE_PROFIT",
+                        "urgency": "HIGH",
+                        "current_size": round(cur_size, 4),
+                        "avg_price": round(avg_px, 4),
+                        "best_bid": round(best_bid, 4),
+                        "best_ask": round(best_ask, 4),
+                        "sell_pct": 100.0,
+                        "sell_shares": round(cur_size, 4),
+                        "target_price": round(best_bid, 4),
+                        "post_only": False,
+                        "tick_size": tick_sz,
+                        "neg_risk": neg_risk,
+                        "est_realized_pnl_usd": est_realized,
+                        "reasoning_id": (
+                            f"Watchdog 30d Instant Auto-TP: best_bid ${best_bid:.3f} >= ambang ${tp_thresh:.3f} "
+                            f"(avg ${avg_px:.3f}, bid depth ${bid_depth_tp:.2f}). Kunci profit segera & bebaskan modal."
+                        ),
+                    }
+                    # Re-check mode & auto flag tepat sebelum eksekusi
+                    with self._lock:
+                        still_ok = (
+                            self.config.get("mode") == "live"
+                            and self.config.get("auto_enabled")
+                            and self.config.get("auto_manage_positions", True)
+                            and not self.config.get("kill_switch")
+                        )
+                    if not still_ok:
+                        break
+                    ok_tp, msg_tp, _ = self.execute_position_action(tp_act, source="watchdog")
+                    if ok_tp:
+                        tp_exec_cnt += 1
+                        with self._lock:
+                            self._watchdog_tp_count += 1
+                            self._watchdog_last_event = f"Instant TP {title[:36]} @ ${best_bid:.3f} ({est_realized:+.2f})"
+                        self._log(
+                            "ORDER",
+                            f"[WATCHDOG 30d INSTANT TP] {title} ({outcome}) @ ${best_bid:.3f} (avg ${avg_px:.3f}, est {est_realized:+.2f})",
+                            category="WATCHDOG",
+                            detail={"asset_id": aid, "best_bid": best_bid, "avg_price": avg_px, "bid_depth_tp_usd": bid_depth_tp, "result": msg_tp},
+                        )
+                        continue
+                    else:
+                        self._log(
+                            "WARN",
+                            f"[WATCHDOG 30d TP SKIP] {title} @ ${best_bid:.3f}: {msg_tp}",
+                            category="WATCHDOG",
+                            detail={"asset_id": aid, "best_bid": best_bid, "reason": msg_tp},
+                        )
+                        continue
+
+                # ================= JALUR B: EMERGENCY SL AUDIT (~10 DETIK, 1 KOTA) =================
+                drop_from_avg = round(avg_px - best_bid, 4)
+                drop_from_peak = round(peak_bid - best_bid, 4)
+                triggered_drop = (drop_from_avg >= sl_drop) or (drop_from_peak >= sl_drop)
+                if not (triggered_drop and best_bid < avg_px and best_bid >= 0.03):
+                    continue
+                if not gemini_enabled:
+                    continue
+
+                # Throttle 3 menit per posisi KECUALI harga jatuh lagi >= 6¢ dari harga audit SL terakhir
+                in_throttle = (now_ts - last_sl_audit_ts) < sl_throttle
+                second_leg_down = (last_sl_audit_bid is not None) and ((last_sl_audit_bid - best_bid) >= sl_drop)
+                if in_throttle and not second_leg_down:
+                    continue
+
+                # Wajib punya konteks meteorologi kota agar Gemini tidak menilai buta
+                if cached_ev is None or cached_br is None:
+                    continue
+
+                kind = str(cached_ev.get("kind") or "highest")
+                unit = str(cached_ev.get("unit") or "C")
+                target_date = str(cached_ev.get("target_date") or "")
+                utc_off = int(cached_ev.get("utc_offset_seconds") or 0)
+                lo = float(cached_br.get("lo") or -9999.0)
+                hi = float(cached_br.get("hi") or 9999.0)
+
+                # Tarik METAR TERBARU khusus 1 bandara ICAO ini (< 0.5 detik)
+                fresh_metar = wb.refresh_single_icao_metar_summary(
+                    icao=icao,
+                    target_date=target_date,
+                    unit=unit,
+                    utc_offset_sec=utc_off,
+                )
+                obs_max_r = (fresh_metar or {}).get("metar_obs_max_rounded")
+                if obs_max_r is None:
+                    obs_max_r = cached_ev.get("metar_obs_max_rounded")
+                obs_min_r = (fresh_metar or {}).get("metar_obs_min_rounded")
+                if obs_min_r is None:
+                    obs_min_r = cached_ev.get("metar_obs_min_rounded")
+
+                is_math_won = False
+                if cached_pfx == "no":
+                    is_math_won = (
+                        (kind == "highest" and obs_max_r is not None and obs_max_r > hi)
+                        or (kind == "lowest" and obs_min_r is not None and obs_min_r < lo)
+                    )
+
+                if is_math_won:
+                    with self._lock:
+                        self._watchdog_sl_audit_ts[aid] = now_ts
+                        self._watchdog_sl_audit_bid[aid] = best_bid
+                        self._watchdog_last_event = f"SL Dibatalkan (Math Lock Menang): {title[:34]}"
+                    self._log(
+                        "INFO",
+                        f"[WATCHDOG 30d] Bid {title} turun ke ${best_bid:.3f}, tapi METAR terbaru {icao} konfirmasi LOCK MATEMATIS MENANG — tahan posisi (0 panggilan Gemini).",
+                        category="WATCHDOG",
+                        detail={"asset_id": aid, "icao": icao, "best_bid": best_bid, "obs_max_rounded": obs_max_r, "obs_min_rounded": obs_min_r},
+                    )
+                    continue
+
+                weather_live = {
+                    "icao": icao,
+                    "kind": kind,
+                    "unit": unit,
+                    "bracket_label": cached_br.get("label"),
+                    "bracket_lo": lo,
+                    "bracket_hi": hi,
+                    "local_now": (fresh_metar or {}).get("local_now") or cached_ev.get("local_now"),
+                    "sunset_local": cached_ev.get("sunset_local"),
+                    "is_after_sunset": bool(cached_ev.get("is_after_sunset")),
+                    "hours_remaining": cached_ev.get("hours_remaining"),
+                    "metar_obs_max": (fresh_metar or {}).get("metar_obs_max") if fresh_metar else cached_ev.get("metar_obs_max"),
+                    "metar_obs_min": (fresh_metar or {}).get("metar_obs_min") if fresh_metar else cached_ev.get("metar_obs_min"),
+                    "metar_obs_max_rounded": obs_max_r,
+                    "metar_obs_min_rounded": obs_min_r,
+                    "latest_temp": (fresh_metar or {}).get("latest_temp") if fresh_metar else cached_ev.get("latest_temp"),
+                    "metar_age_min": (fresh_metar or {}).get("metar_age_min") if fresh_metar else cached_ev.get("metar_age_min"),
+                    "trend_3h": (fresh_metar or {}).get("trend_3h") if fresh_metar else cached_ev.get("trend_3h"),
+                    "metar_raw_last3": (fresh_metar or {}).get("metar_raw_last3") if fresh_metar else cached_ev.get("metar_raw_last3"),
+                    "fc_rem_max_worst": cached_ev.get("fc_rem_max_worst"),
+                    "fc_rem_min_worst": cached_ev.get("fc_rem_min_worst"),
+                    "model_spread_c": cached_ev.get("model_spread_c"),
+                    "cloud_rem_min_pct": cached_ev.get("cloud_rem_min_pct"),
+                    "cloud_rem_max_pct": cached_ev.get("cloud_rem_max_pct"),
+                    "wind_dir_rem_shift_deg": cached_ev.get("wind_dir_rem_shift_deg"),
+                    "pressure_change_rem_hpa": cached_ev.get("pressure_change_rem_hpa"),
+                    "fresh_metar_fetched": bool(fresh_metar),
+                }
+                prof_cap_pct = round(((best_bid - avg_px) / max(0.001, 1.0 - avg_px)) * 100.0, 1) if avg_px < 0.999 else 0.0
+                pos_enriched = {
+                    "asset_id": aid,
+                    "title": title,
+                    "outcome": outcome,
+                    "url": p.get("url") or "",
+                    "icao": icao,
+                    "kind": kind,
+                    "local_hour": float(cached_ev.get("local_hour") or 0.0),
+                    "is_after_sunset": bool(cached_ev.get("is_after_sunset")),
+                    "is_math_lock_won": False,
+                    "current_size": round(cur_size, 4),
+                    "avg_price": round(avg_px, 4),
+                    "current_price": round(best_bid, 4),
+                    "best_bid": round(best_bid, 4),
+                    "best_ask": round(best_ask, 4),
+                    "bid_ask_spread": spread,
+                    "bid_depth_5c_usd": bid_depth_5c,
+                    "tick_size": tick_sz,
+                    "neg_risk": neg_risk,
+                    "cost_usd": round(cur_cost, 2),
+                    "current_value_usd": round(cur_size * best_bid, 2),
+                    "unrealized_pnl_usd": round((best_bid - avg_px) * cur_size, 4),
+                    "profit_captured_pct": prof_cap_pct,
+                    "weather_live": weather_live,
+                }
+                drop_reason = (
+                    f"best_bid turun ke ${best_bid:.3f} (turun {drop_from_avg*100:.1f}¢ dari avg ${avg_px:.3f}, "
+                    f"turun {drop_from_peak*100:.1f}¢ dari puncak ${peak_bid:.3f})"
+                )
+                acct_sum = {
+                    "mode": "live",
+                    "cash_balance_usd": pnl_sum.get("cash_balance_usd", 0.0),
+                    "total_equity_usd": pnl_sum.get("total_equity_usd", self._effective_bankroll(refresh_live=False)),
+                }
+
+                self._log(
+                    "WARN",
+                    f"[WATCHDOG 30d ALERT] {title} ({outcome}) — {drop_reason}. Memicu Audit SL Darurat 1-kota ({icao})...",
+                    category="WATCHDOG",
+                    detail={"asset_id": aid, "icao": icao, "best_bid": best_bid, "avg_price": avg_px, "peak_bid": peak_bid, "fresh_metar": bool(fresh_metar)},
+                )
+                with self._lock:
+                    self._watchdog_sl_audit_ts[aid] = now_ts
+                    self._watchdog_sl_audit_bid[aid] = best_bid
+                    self._watchdog_sl_audits += 1
+                sl_audit_cnt += 1
+
+                g_res = wb.call_gemini_emergency_sl_audit(
+                    pos_enriched=pos_enriched,
+                    account_summary=acct_sum,
+                    model=model,
+                    drop_reason=drop_reason,
+                )
+                if not g_res or g_res.get("error"):
+                    self._log(
+                        "ERROR",
+                        f"[WATCHDOG 30d SL AUDIT GAGAL] {title}: {(g_res or {}).get('error', 'no response')}",
+                        category="WATCHDOG",
+                    )
+                    continue
+
+                verified_acts = g_res.get("position_actions") or []
+                sl_act = next((a for a in verified_acts if str(a.get("action") or "").upper() == "STOP_LOSS"), None)
+                if sl_act is not None:
+                    with self._lock:
+                        still_ok = (
+                            self.config.get("mode") == "live"
+                            and self.config.get("auto_enabled")
+                            and self.config.get("auto_manage_positions", True)
+                            and not self.config.get("kill_switch")
+                        )
+                    if not still_ok:
+                        break
+                    ok_sl, msg_sl, _ = self.execute_position_action(sl_act, source="watchdog")
+                    if ok_sl:
+                        sl_exec_cnt += 1
+                        with self._lock:
+                            self._watchdog_sl_execs += 1
+                            self._watchdog_last_event = f"SL Darurat {title[:34]} @ ${sl_act.get('target_price', best_bid):.3f}"
+                        self._log(
+                            "ORDER",
+                            f"[WATCHDOG 30d STOP LOSS DIEKSEKUSI] {title} ({outcome}): {msg_sl} | Alasan: {sl_act.get('reasoning_id', '-')}",
+                            category="WATCHDOG",
+                            detail={"action": sl_act, "model_used": g_res.get("model_used")},
+                        )
+                    else:
+                        self._log(
+                            "WARN",
+                            f"[WATCHDOG 30d SL GAGAL EKSEKUSI] {title}: {msg_sl}",
+                            category="WATCHDOG",
+                            detail={"action": sl_act, "reason": msg_sl},
+                        )
+                else:
+                    hold_rec = verified_acts[0] if verified_acts else {}
+                    hold_reason = hold_rec.get("reasoning_id") or g_res.get("summary_id") or "Cuaca METAR masih aman."
+                    with self._lock:
+                        self._watchdog_last_event = f"Audit SL -> HOLD: {title[:36]}"
+                    self._log(
+                        "DECISION",
+                        f"[WATCHDOG 30d AUDIT SL -> HOLD] {title} ({outcome}, bid ${best_bid:.3f}): {hold_reason}",
+                        category="WATCHDOG",
+                        detail={"asset_id": aid, "model_used": g_res.get("model_used"), "best_bid": best_bid, "reasoning_id": hold_reason},
+                    )
+
+            return {
+                "ok": True,
+                "monitored": len(monitored),
+                "tp_executed": tp_exec_cnt,
+                "sl_audits": sl_audit_cnt,
+                "sl_executed": sl_exec_cnt,
+            }
+        finally:
+            self._watchdog_lock.release()
 
     def _effective_bankroll(self, refresh_live: bool = False) -> float:
         """
@@ -2049,11 +2517,17 @@ class WeatherAutoTrader:
             # Cooldown anti-churning 15 menit untuk TP/ADD (STOP_LOSS darurat & klik manual LEWATI cooldown!)
             cooldown = int(self.config.get("position_cooldown_sec") or 900)
             last_act_ts = float(self.position_action_cooldowns.get(aid) or 0.0)
-            if source == "auto" and act != "STOP_LOSS" and (time.time() - last_act_ts) < cooldown:
+            if source != "manual" and act != "STOP_LOSS" and (time.time() - last_act_ts) < cooldown:
                 rem = int(cooldown - (time.time() - last_act_ts))
                 return False, f"Cooldown anti-churning aktif untuk {title} ({rem}d tersisa).", None
 
             if act in ("TAKE_PROFIT", "STOP_LOSS"):
+                # Anti-double-SELL 90 detik antara Watchdog 30d & Daemon 5m (termasuk STOP_LOSS)
+                last_sell_ts = float(self._recent_closed_sell_ts.get(aid) or 0.0)
+                if source != "manual" and (time.time() - last_sell_ts) < 90.0:
+                    rem_s = int(90.0 - (time.time() - last_sell_ts))
+                    return False, f"Anti-Double-SELL aktif untuk {title} (baru saja dijual, {rem_s}d tersisa).", None
+
                 sell_shares = round(float(act_obj.get("sell_shares") or act_obj.get("current_size") or 0.0), 2)
                 if sell_shares < 1.0:
                     return False, f"Jumlah shares jual terlalu kecil ({sell_shares}).", None
@@ -2071,10 +2545,16 @@ class WeatherAutoTrader:
                             return False, f"Wallet LIVE belum terhubung: {msg_c}", None
                     if self.geoblock.get("blocked"):
                         return False, f"Geo-blocked oleh Polymarket ({self.geoblock.get('country')}).", None
-                    # Bebaskan saldo tertahan: batalkan dulu semua open BUY order di token yang sama sebelum TP/SL!
+                    # 1. Cegah double-SELL jika sudah ada open SELL di CLOB untuk token yang sama
+                    # 2. Bebaskan saldo tertahan: batalkan dulu semua open BUY order di token yang sama sebelum TP/SL!
                     try:
                         for co in self.live_client.get_open_orders():
-                            if str(co.get("asset_id") or "") == aid and str(co.get("side") or "").upper() == "BUY":
+                            if str(co.get("asset_id") or "") != aid:
+                                continue
+                            co_side = str(co.get("side") or "").upper()
+                            if co_side == "SELL" and source != "manual":
+                                return False, f"Sudah ada open SELL order aktif di Polymarket CLOB untuk {title}.", None
+                            if co_side == "BUY":
                                 co_id = str(co.get("order_id") or co.get("id") or "")
                                 if co_id:
                                     ok_x, msg_x = self.live_client.cancel_order(co_id)
@@ -2130,7 +2610,9 @@ class WeatherAutoTrader:
                     self.trade_history.insert(0, rec)
                 else:
                     self.open_orders.insert(0, rec)
-                self.position_action_cooldowns[aid] = time.time()
+                now_exec = time.time()
+                self.position_action_cooldowns[aid] = now_exec
+                self._recent_closed_sell_ts[aid] = now_exec
                 msg = (
                     f"[{mode.upper()} {act} · {'TERISI' if is_filled else 'OPEN MAKER'}] "
                     f"{title} ({outcome}) | Jual {sell_shares:.2f} sh @ ${sell_px:.3f} (Nilai ${proceeds:.2f}, Est. Realized PnL {est_pnl:+.2f})"
@@ -2521,6 +3003,14 @@ class WeatherAutoTrader:
                 self.config["max_events"] = 0 if mv <= 0 else max(10, min(500, mv))
             if "model" in patch and str(patch["model"]).strip():
                 self.config["model"] = str(patch["model"]).strip()
+            if "watchdog_enabled" in patch:
+                self.config["watchdog_enabled"] = bool(patch["watchdog_enabled"])
+            if "watchdog_interval_sec" in patch:
+                self.config["watchdog_interval_sec"] = max(15, min(120, int(patch["watchdog_interval_sec"])))
+            if "watchdog_tp_bid_threshold" in patch:
+                self.config["watchdog_tp_bid_threshold"] = round(max(0.95, min(0.998, float(patch["watchdog_tp_bid_threshold"]))), 4)
+            if "watchdog_sl_drop_cents" in patch:
+                self.config["watchdog_sl_drop_cents"] = round(max(0.03, min(0.25, float(patch["watchdog_sl_drop_cents"]))), 4)
 
             self._save_state()
             ev_lbl = "SEMUA" if self.config["max_events"] == 0 else str(self.config["max_events"])
@@ -2646,7 +3136,11 @@ class WeatherAutoTrader:
             matched = bot_sell_by_key.get(ck)
             if matched:
                 src = str(matched.get("source") or "").lower()
-                if "auto_take_profit" in src:
+                if "watchdog_take_profit" in src:
+                    cc["exec_source"] = "Auto TP Cepat · Watchdog 30d"
+                    cc["exit_type"] = "TAKE_PROFIT"
+                    cc["status"] = "TAKE PROFIT"
+                elif "auto_take_profit" in src:
                     cc["exec_source"] = "Auto TP · Gemini 4"
                     cc["exit_type"] = "TAKE_PROFIT"
                     cc["status"] = "TAKE PROFIT"
@@ -2654,6 +3148,10 @@ class WeatherAutoTrader:
                     cc["exec_source"] = "Manual TP · Dashboard"
                     cc["exit_type"] = "TAKE_PROFIT"
                     cc["status"] = "TAKE PROFIT"
+                elif "watchdog_stop_loss" in src:
+                    cc["exec_source"] = "Auto SL Darurat · Watchdog 30d"
+                    cc["exit_type"] = "STOP_LOSS"
+                    cc["status"] = "STOP LOSS"
                 elif "auto_stop_loss" in src:
                     cc["exec_source"] = "Auto SL Darurat · Gemini 4"
                     cc["exit_type"] = "STOP_LOSS"
@@ -2736,6 +3234,17 @@ class WeatherAutoTrader:
                             "order_style": co.get("order_type") or "GTC",
                             "status": "OPEN",
                         })
+            wd_alive = bool(self._watchdog_thread and self._watchdog_thread.is_alive())
+            wd_active = bool(
+                wd_alive
+                and self.config.get("watchdog_enabled", True)
+                and cur_mode == "live"
+                and self.config.get("auto_enabled")
+                and self.config.get("auto_manage_positions", True)
+                and not self.config.get("kill_switch")
+                and self.live_client.connected
+                and not self.geoblock.get("blocked")
+            )
             return {
                 "daemon_alive": bool(self._thread and self._thread.is_alive()),
                 "is_ticking": self.is_ticking,
@@ -2745,6 +3254,21 @@ class WeatherAutoTrader:
                 "last_tick_duration_sec": self.last_tick_duration_sec,
                 "next_tick_in_sec": next_in,
                 "config": dict(self.config),
+                "watchdog": {
+                    "alive": wd_alive,
+                    "enabled": bool(self.config.get("watchdog_enabled", True)),
+                    "active": wd_active,
+                    "interval_sec": int(self.config.get("watchdog_interval_sec") or 30),
+                    "tp_bid_threshold": float(self.config.get("watchdog_tp_bid_threshold") or 0.988),
+                    "sl_drop_cents": float(self.config.get("watchdog_sl_drop_cents") or 0.06),
+                    "checks_count": int(self._watchdog_checks),
+                    "monitored_positions": int(self._watchdog_monitored_count),
+                    "last_check_wib": self._watchdog_last_check_wib,
+                    "instant_tp_count": int(self._watchdog_tp_count),
+                    "emergency_sl_audits": int(self._watchdog_sl_audits),
+                    "emergency_sl_execs": int(self._watchdog_sl_execs),
+                    "last_event": self._watchdog_last_event,
+                },
                 "wallet": {
                     "configured": creds["configured"],
                     "missing_funder": creds["missing_funder"],

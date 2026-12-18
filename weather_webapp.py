@@ -387,11 +387,14 @@ class WeatherWebHandler(http.server.BaseHTTPRequestHandler):
 
         if parsed.path == "/healthz":
             st = TRADER.get_status()
+            wd = st.get("watchdog") or {}
             self._send_json(200, {
                 "status": "ok",
                 "gemini_key_configured": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
                 "auth_enabled": AUTH_ENABLED,
                 "daemon_alive": st["daemon_alive"],
+                "watchdog_alive": bool(wd.get("alive")),
+                "watchdog_active": bool(wd.get("active")),
                 "bot_mode": st["config"]["mode"],
                 "wallet_connected": st["wallet"]["connected"],
             })
