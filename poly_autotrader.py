@@ -3602,14 +3602,127 @@ class WeatherAutoTrader:
             self._portfolio_cache = snap
             self._portfolio_cache_ts = time.time()
 
-        # Gabungkan open orders CLOB live + open orders lokal (PAPER) tanpa duplikat ID
+        # Gabungkan & perkaya open orders CLOB live + lokal (PAPER) agar judul market, bracket, link, & countdown TTL selalu tampil lengkap seperti Polymarket!
+        ttl_std = max(120, int(self.config.get("order_ttl_sec") or 900))
+        ttl_sniper = max(ttl_std, int(self.config.get("maker_sniper_ttl_sec") or 2700))
         with self._lock:
-            seen_ids = {str(o.get("order_id") or o.get("id")) for o in snap.get("clob_open_orders", [])}
-            combined_open = list(snap.get("clob_open_orders", []))
+            local_by_id: Dict[str, Dict[str, Any]] = {}
+            local_by_tok: Dict[str, Dict[str, Any]] = {}
+            for lo in self.open_orders:
+                loid = str(lo.get("order_id") or "")
+                ltok = str(lo.get("token_id") or "")
+                if loid:
+                    local_by_id[loid] = lo
+                if ltok and ltok not in local_by_tok:
+                    local_by_tok[ltok] = lo
+            for th in self.trade_history[:150]:
+                toid = str(th.get("order_id") or "")
+                ttok = str(th.get("token_id") or "")
+                if toid and toid not in local_by_id:
+                    local_by_id[toid] = th
+                if ttok and ttok not in local_by_tok:
+                    local_by_tok[ttok] = th
+
+            scan_by_tok: Dict[str, Dict[str, Any]] = {}
+            _ldr = getattr(self, "last_dataset_result", None)
+            last_res = _ldr if isinstance(_ldr, dict) else {}
+            for ev in (last_res.get("events") or []):
+                ev_t = str(ev.get("event_title") or "")
+                ev_u = str(ev.get("url") or "")
+                ev_i = str(ev.get("icao") or "")
+                for br in (ev.get("brackets") or []):
+                    b_lbl = str(br.get("label") or "")
+                    yt = str(br.get("yes_token_id") or "")
+                    nt = str(br.get("no_token_id") or "")
+                    if yt:
+                        scan_by_tok[yt] = {"event_title": ev_t, "bracket": b_lbl, "url": ev_u, "icao": ev_i, "outcome": "Yes"}
+                    if nt:
+                        scan_by_tok[nt] = {"event_title": ev_t, "bracket": b_lbl, "url": ev_u, "icao": ev_i, "outcome": "No"}
+            for ap in (snap.get("active_positions") or []) + (snap.get("closed_positions") or []):
+                at = str(ap.get("asset_id") or "")
+                if at and at not in scan_by_tok:
+                    scan_by_tok[at] = {
+                        "event_title": str(ap.get("title") or ""),
+                        "bracket": "",
+                        "url": str(ap.get("url") or ""),
+                        "icao": "",
+                        "outcome": str(ap.get("outcome") or ""),
+                    }
+
+            def _enrich_order_row(raw_o: Dict[str, Any], is_clob: bool) -> Dict[str, Any]:
+                row = dict(raw_o)
+                oid_s = str(row.get("order_id") or row.get("id") or "")
+                aid_s = str(row.get("asset_id") or row.get("token_id") or "")
+                loc = local_by_id.get(oid_s) or {}
+                sc = scan_by_tok.get(aid_s) or {}
+                loc_tok = local_by_tok.get(aid_s) or {}
+
+                ev_title = str(row.get("event_title") or loc.get("event_title") or sc.get("event_title") or loc_tok.get("event_title") or "")
+                brk = str(row.get("bracket") or loc.get("bracket") or sc.get("bracket") or loc_tok.get("bracket") or "")
+                url_v = str(row.get("url") or loc.get("url") or sc.get("url") or loc_tok.get("url") or "")
+                icao_v = str(row.get("icao") or loc.get("icao") or sc.get("icao") or loc_tok.get("icao") or "")
+                ostyle = str(row.get("order_style") or loc.get("order_style") or ("clob_external" if is_clob else "limit_instant"))
+                post_only_v = bool(row.get("post_only") or loc.get("post_only") or ostyle in ("maker_sniper", "maker_post_only"))
+
+                side_raw = str(row.get("side") or "").upper()
+                act_raw = str(row.get("action") or loc.get("action") or "").upper()
+                if not side_raw:
+                    side_raw = "SELL" if act_raw.startswith("SELL") else "BUY"
+                side_clean = "Sell" if side_raw.startswith("SELL") else "Buy"
+
+                out_raw = str(row.get("outcome") or sc.get("outcome") or "").strip()
+                if not out_raw:
+                    if "NO" in act_raw:
+                        out_raw = "No"
+                    elif "YES" in act_raw:
+                        out_raw = "Yes"
+                    else:
+                        out_raw = "-"
+                outcome_clean = "Yes" if out_raw.upper() == "YES" else ("No" if out_raw.upper() == "NO" else out_raw)
+
+                px_v = float(row.get("price") or 0.0)
+                orig_sz = float(row.get("original_size") if row.get("original_size") is not None else (row.get("shares") or 0.0))
+                match_sz = float(row.get("size_matched") or 0.0)
+                tot_usd = round(orig_sz * px_v, 2) if orig_sz > 0 and px_v > 0 else round(float(row.get("cost_usd") or row.get("remaining_usd") or 0.0), 2)
+                rem_usd = float(row.get("remaining_usd") if row.get("remaining_usd") is not None else round(max(0.0, orig_sz - match_sz) * px_v, 2))
+
+                c_ts = float(row.get("created_ts") or loc.get("created_ts") or 0.0)
+                bot_ttl = ttl_sniper if ostyle in ("maker_sniper", "clob_external") else ttl_std
+                exp_in = max(0, int(bot_ttl - (now - c_ts))) if c_ts > 0 else None
+
+                row["order_id"] = oid_s
+                row["asset_id"] = aid_s
+                row["event_title"] = ev_title
+                row["bracket"] = brk
+                row["url"] = url_v
+                row["icao"] = icao_v
+                row["order_style"] = ostyle
+                row["post_only"] = post_only_v
+                row["side_clean"] = side_clean
+                row["outcome_clean"] = outcome_clean
+                row["original_size"] = round(orig_sz, 2)
+                row["size_matched"] = round(match_sz, 2)
+                row["total_usd"] = round(tot_usd, 2)
+                row["remaining_usd"] = round(rem_usd, 2)
+                row["expiration_label"] = "Until cancelled"
+                row["bot_ttl_sec"] = bot_ttl
+                row["expires_in_sec"] = exp_in
+                if not row.get("created_at_wib") and loc.get("created_at_wib"):
+                    row["created_at_wib"] = loc.get("created_at_wib")
+                return row
+
+            seen_ids: Set[str] = set()
+            combined_open: List[Dict[str, Any]] = []
+            for co in (snap.get("clob_open_orders") or []):
+                er = _enrich_order_row(co, is_clob=True)
+                oid = str(er.get("order_id") or "")
+                if oid:
+                    seen_ids.add(oid)
+                combined_open.append(er)
             for o in self.open_orders:
                 oid = str(o.get("order_id") or "")
                 if oid and oid not in seen_ids:
-                    combined_open.append(dict(o))
+                    combined_open.append(_enrich_order_row(o, is_clob=False))
                     seen_ids.add(oid)
             bot_hist = list(self.trade_history[:300])
 
