@@ -539,6 +539,31 @@ class LivePolymarketClient:
             status = str(getattr(resp, "status", "live")).upper()
             return {"order_id": oid, "status": status, "raw": str(resp)}
 
+    def place_sell_order(
+        self,
+        token_id: str,
+        price: float,
+        size: float,
+        post_only: bool = False,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if not self.connected or self.client is None:
+                raise RuntimeError("Polymarket V2 client belum terhubung.")
+            resp = self.client.place_limit_order(
+                asset_id=str(token_id),
+                price=float(price),
+                size=float(size),
+                side="SELL",
+                post_only=bool(post_only),
+            )
+            if not getattr(resp, "ok", False):
+                code = getattr(resp, "code", "unknown")
+                msg = getattr(resp, "message", str(resp))
+                raise RuntimeError(f"Order SELL ditolak CLOB ({code}): {msg}")
+            oid = str(getattr(resp, "order_id", "") or f"clob-sell-{int(time.time())}")
+            status = str(getattr(resp, "status", "live")).upper()
+            return {"order_id": oid, "status": status, "raw": str(resp)}
+
     def cancel_order(self, order_id: str) -> Tuple[bool, str]:
         with self._lock:
             if not self.connected or self.client is None:
@@ -587,6 +612,7 @@ class WeatherAutoTrader:
         self.config: Dict[str, Any] = {
             "mode": "paper",  # Selalu mulai PAPER kecuali wallet siap & env/user aktifkan LIVE
             "auto_enabled": env_auto,
+            "auto_manage_positions": True,  # Auto-eksekusi TP / SL / ADD_POSITION dari Gemini + Rem Besi
             "order_style": "limit_instant",  # "limit_instant" | "maker_post_only"
             "capital_usd": float(os.environ.get("BOT_CAPITAL_USD", "100")),
             "max_events": int(os.environ.get("BOT_MAX_EVENTS", "0")),  # 0 = SEMUA KOTA AKTIF
@@ -595,6 +621,7 @@ class WeatherAutoTrader:
             "max_exposure_pct": 80.0,
             "max_daily_trades": 6,
             "order_ttl_sec": 900,  # 15 menit auto-cancel order menggantung
+            "position_cooldown_sec": 900,  # 15 menit anti-churning untuk TP/ADD (SL darurat melewati cooldown)
             "kill_switch": False,
         }
 
@@ -603,6 +630,9 @@ class WeatherAutoTrader:
         self.trade_history: List[Dict[str, Any]] = []
         self.purchased_keys_by_day: Dict[str, List[str]] = {}
         self.purchased_tokens_by_day: Dict[str, List[str]] = {}
+        self.position_action_cooldowns: Dict[str, float] = {}
+        self._last_pos_audit_ts: float = 0.0
+        self._last_pos_prices: Dict[str, float] = {}
         self.logs: List[Dict[str, Any]] = []
         self._log_seq: int = 0
         self.audit_log_file: str = os.environ.get("BOT_AUDIT_LOG_FILE", "/tmp/poly_audit_logs.jsonl")
@@ -841,11 +871,17 @@ class WeatherAutoTrader:
         with self._lock:
             for o in self.open_orders:
                 if o.get("mode") == mode and o.get("status") == "OPEN":
-                    total += float(o.get("cost_usd") or 0.0)
+                    act_u = str(o.get("action") or "").upper()
+                    if not act_u.startswith("SELL"):
+                        total += float(o.get("cost_usd") or 0.0)
             for t in self.trade_history:
                 if t.get("mode") == mode and t.get("day_utc") == today and t.get("status") == "FILLED":
-                    total += float(t.get("cost_usd") or 0.0)
-        return round(total, 2)
+                    act_u = str(t.get("action") or "").upper()
+                    if act_u.startswith("SELL"):
+                        total -= float(t.get("cost_usd") or 0.0)
+                    else:
+                        total += float(t.get("cost_usd") or 0.0)
+        return round(max(0.0, total), 2)
 
     def _today_trade_count(self) -> int:
         mode = self.config.get("mode", "paper")
@@ -853,7 +889,10 @@ class WeatherAutoTrader:
         with self._lock:
             return sum(
                 1 for t in self.trade_history
-                if t.get("mode") == mode and t.get("day_utc") == today and t.get("status") in ("FILLED", "OPEN")
+                if t.get("mode") == mode
+                and t.get("day_utc") == today
+                and t.get("status") in ("FILLED", "OPEN")
+                and not str(t.get("action") or "").upper().startswith("SELL")
             )
 
     def _is_already_bought(self, order_key: str, token_id: str) -> bool:
@@ -1135,13 +1174,406 @@ class WeatherAutoTrader:
             self._save_state()
             return True, msg, order_rec
 
+    def build_portfolio_context_for_gemini(
+        self,
+        dataset: Dict[str, Any],
+        force_audit: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Kumpulkan posisi aktif + open orders + PnL dari akun Polymarket dan perkaya tiap posisi
+        dengan telemetri cuaca live (METAR terbaru, ECMWF/GFS, sunset, orderbook Bid/Ask) agar
+        Gemini 4 Carbon bisa memutuskan HOLD / TAKE_PROFIT / STOP_LOSS / ADD_POSITION secara objektif.
+        """
+        port = self.get_portfolio(force=True)
+        pnl = port.get("pnl_summary") or {}
+        raw_positions = list(port.get("active_positions") or [])
+        open_orders = list(port.get("combined_open_orders") or [])
+
+        # Index event & bracket dari dataset live berdasarkan token_id
+        ev_by_token: Dict[str, Tuple[Dict[str, Any], Dict[str, Any], str]] = {}
+        for ev in (dataset.get("events") or []):
+            for b in (ev.get("brackets") or []):
+                if b.get("yes_token_id"):
+                    ev_by_token[str(b["yes_token_id"])] = (ev, b, "yes")
+                if b.get("no_token_id"):
+                    ev_by_token[str(b["no_token_id"])] = (ev, b, "no")
+
+        # Tarik orderbook CLOB langsung untuk posisi aktif yang belum tercakup di dataset
+        missing_aids = [str(p["asset_id"]) for p in raw_positions if p.get("asset_id") and str(p["asset_id"]) not in ev_by_token]
+        extra_books = wb.fetch_clob_books(missing_aids) if missing_aids else {}
+
+        enriched_positions: List[Dict[str, Any]] = []
+        price_moved = False
+        now_ts = time.time()
+        new_prices: Dict[str, float] = {}
+
+        for p in raw_positions:
+            aid = str(p.get("asset_id") or "")
+            avg_px = float(p.get("avg_price") or 0.0)
+            cur_px = float(p.get("current_price") or 0.0)
+            best_bid = cur_px
+            best_ask = cur_px
+            spread = 0.0
+            bid_depth_5c = 0.0
+            ask_safe_liq = 0.0
+            ask_safe_limit = min(0.985, cur_px + 0.02)
+            tick_sz = 0.01
+            neg_risk = True
+            weather_info: Dict[str, Any] = {}
+            is_math_won = False
+            is_after_ss = False
+            kind = "highest"
+            local_hr = 0.0
+            icao = "-"
+
+            if aid in ev_by_token:
+                ev, b, pfx = ev_by_token[aid]
+                best_bid = float(b.get(f"{pfx}_best_bid") or cur_px)
+                best_ask = float(b.get(f"{pfx}_ask") or cur_px)
+                spread = float(b.get(f"{pfx}_spread") if b.get(f"{pfx}_spread") is not None else max(0.0, best_ask - best_bid))
+                bid_depth_5c = float(b.get(f"{pfx}_bid_depth_5c_usd") or 0.0)
+                ask_safe_liq = float(b.get(f"{pfx}_safe_liq_usd") or 0.0)
+                ask_safe_limit = float(b.get(f"{pfx}_safe_limit") or min(0.985, best_ask + 0.02))
+                tick_sz = float(b.get("tick_size") or 0.01)
+                neg_risk = bool(b.get("neg_risk", True))
+                kind = str(ev.get("kind") or "highest")
+                is_after_ss = bool(ev.get("is_after_sunset"))
+                local_hr = float(ev.get("local_hour") or 0.0)
+                icao = str(ev.get("icao") or "-")
+
+                lo = float(b.get("lo") or -9999.0)
+                hi = float(b.get("hi") or 9999.0)
+                obs_max_r = ev.get("metar_obs_max_rounded")
+                obs_min_r = ev.get("metar_obs_min_rounded")
+                if pfx == "no":
+                    is_math_won = (
+                        (kind == "highest" and obs_max_r is not None and obs_max_r > hi)
+                        or (kind == "lowest" and obs_min_r is not None and obs_min_r < lo)
+                    )
+                weather_info = {
+                    "icao": icao,
+                    "kind": kind,
+                    "unit": ev.get("unit"),
+                    "bracket_label": b.get("label"),
+                    "local_now": ev.get("local_now"),
+                    "sunset_local": ev.get("sunset_local"),
+                    "is_after_sunset": is_after_ss,
+                    "hours_remaining": ev.get("hours_remaining"),
+                    "metar_obs_max": ev.get("metar_obs_max"),
+                    "metar_obs_min": ev.get("metar_obs_min"),
+                    "latest_temp": ev.get("latest_temp"),
+                    "metar_age_min": ev.get("metar_age_min"),
+                    "trend_3h": ev.get("trend_3h"),
+                    "fc_rem_max_worst": ev.get("fc_rem_max_worst"),
+                    "fc_rem_min_worst": ev.get("fc_rem_min_worst"),
+                    "model_spread_c": ev.get("model_spread_c"),
+                    "cloud_rem_min_pct": ev.get("cloud_rem_min_pct"),
+                    "cloud_rem_max_pct": ev.get("cloud_rem_max_pct"),
+                    "wind_dir_rem_shift_deg": ev.get("wind_dir_rem_shift_deg"),
+                    "pressure_change_rem_hpa": ev.get("pressure_change_rem_hpa"),
+                    "metar_raw_last3": ev.get("metar_raw_last3"),
+                }
+            elif aid in extra_books:
+                bk = extra_books[aid]
+                sim_bk = wb.simulate_buy_100(bk.get("asks") or [], {}, budget=float(self.config.get("capital_usd") or 100.0), bids_raw=bk.get("bids") or [])
+                best_bid = float(sim_bk.get("best_bid") or cur_px)
+                best_ask = float(sim_bk.get("best_ask") or cur_px)
+                spread = float(sim_bk.get("bid_ask_spread") or 0.0)
+                bid_depth_5c = float(sim_bk.get("bid_depth_5c_usd") or 0.0)
+                ask_safe_liq = float(sim_bk.get("safe_total_liquidity_usd") or 0.0)
+                ask_safe_limit = float(sim_bk.get("safe_limit_price") or min(0.985, best_ask + 0.02))
+
+            prof_cap_pct = round(((best_bid - avg_px) / max(0.001, 1.0 - avg_px)) * 100.0, 1) if avg_px < 0.999 else 0.0
+            prev_p = self._last_pos_prices.get(aid)
+            if prev_p is None or abs(best_bid - prev_p) >= 0.015 or best_bid >= 0.985 or prof_cap_pct >= 75.0:
+                price_moved = True
+            new_prices[aid] = best_bid
+
+            enriched_positions.append({
+                "asset_id": aid,
+                "title": p.get("title"),
+                "outcome": p.get("outcome"),
+                "status": p.get("status"),
+                "redeemable": bool(p.get("redeemable")),
+                "url": p.get("url"),
+                "icao": icao,
+                "kind": kind,
+                "local_hour": local_hr,
+                "is_after_sunset": is_after_ss,
+                "is_math_lock_won": is_math_won,
+                "current_size": p.get("current_size"),
+                "avg_price": avg_px,
+                "current_price": cur_px,
+                "best_bid": round(best_bid, 4),
+                "best_ask": round(best_ask, 4),
+                "bid_ask_spread": round(spread, 4),
+                "bid_depth_5c_usd": round(bid_depth_5c, 2),
+                "ask_safe_liq_usd": round(ask_safe_liq, 2),
+                "ask_safe_limit": round(ask_safe_limit, 4),
+                "tick_size": tick_sz,
+                "neg_risk": neg_risk,
+                "cost_usd": p.get("cost_usd"),
+                "current_value_usd": p.get("current_value_usd"),
+                "unrealized_pnl_usd": p.get("unrealized_pnl_usd"),
+                "percent_pnl": p.get("percent_pnl"),
+                "profit_captured_pct": prof_cap_pct,
+                "weather_live": weather_info,
+            })
+
+        # Smart Cost Saver untuk audit posisi: audit jika force, ada pergerakan >= 1.5¢ / TP siap, atau sudah >= 15 menit
+        should_audit = bool(enriched_positions) and (
+            force_audit or price_moved or (now_ts - self._last_pos_audit_ts) >= 900.0
+        )
+        if should_audit:
+            self._last_pos_audit_ts = now_ts
+            self._last_pos_prices = new_prices
+
+        eff_cap = float(dataset.get("budget_usd") or self.config.get("capital_usd") or 100.0)
+        return {
+            "total_bankroll_usd": eff_cap,
+            "should_audit_positions": should_audit,
+            "account_summary": {
+                "mode": self.config.get("mode", "paper"),
+                "cash_balance_usd": pnl.get("cash_balance_usd", self.paper_balance_usd),
+                "total_equity_usd": pnl.get("total_equity_usd", eff_cap),
+                "unrealized_pnl_usd": pnl.get("unrealized_pnl_usd", 0.0),
+                "realized_pnl_usd": pnl.get("realized_pnl_usd", 0.0),
+                "cumulative_pnl_usd": pnl.get("cumulative_pnl_usd", 0.0),
+                "current_exposure_usd": self._current_open_exposure_usd(),
+                "max_exposure_pct": self.config.get("max_exposure_pct", 80.0),
+            },
+            "active_positions": enriched_positions,
+            "open_orders": [
+                {
+                    "order_id": o.get("order_id") or o.get("id"),
+                    "side": o.get("side") or o.get("action"),
+                    "price": o.get("price"),
+                    "remaining_usd": o.get("remaining_usd") or o.get("cost_usd"),
+                    "created_at_wib": o.get("created_at_wib"),
+                    "source": o.get("source"),
+                }
+                for o in open_orders
+            ],
+        }
+
+    def execute_position_action(
+        self,
+        act_obj: Dict[str, Any],
+        source: str = "auto",
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        """
+        Eksekusi keputusan Manajer Posisi Gemini yang sudah lolos Rem Besi:
+          - TAKE_PROFIT  : jual sebagian/penuh untuk kunci profit & percepat putaran modal.
+          - STOP_LOSS    : jual darurat 100% di bid agresif (melewati cooldown!) bila cuaca berbalik.
+          - ADD_POSITION : tambah posisi (scale-in) hingga total kumulatif maks 50% per kota.
+        """
+        with self._lock:
+            if self.config.get("kill_switch"):
+                return False, "Kill Switch sedang AKTIF. Nonaktifkan dulu untuk eksekusi posisi.", None
+
+            act = str(act_obj.get("action") or "HOLD").upper()
+            aid = str(act_obj.get("asset_id") or "").strip()
+            title = str(act_obj.get("title") or "Unknown Position")
+            outcome = str(act_obj.get("outcome") or "-")
+            mode = self.config.get("mode", "paper")
+            tick_sz = float(act_obj.get("tick_size") or 0.01)
+
+            if act == "HOLD":
+                return True, f"HOLD dipertahankan untuk {title} ({outcome}).", None
+            if not aid:
+                return False, "asset_id posisi tidak ditemukan.", None
+
+            # Cooldown anti-churning 15 menit untuk TP/ADD (STOP_LOSS darurat & klik manual LEWATI cooldown!)
+            cooldown = int(self.config.get("position_cooldown_sec") or 900)
+            last_act_ts = float(self.position_action_cooldowns.get(aid) or 0.0)
+            if source == "auto" and act != "STOP_LOSS" and (time.time() - last_act_ts) < cooldown:
+                rem = int(cooldown - (time.time() - last_act_ts))
+                return False, f"Cooldown anti-churning aktif untuk {title} ({rem}d tersisa).", None
+
+            if act in ("TAKE_PROFIT", "STOP_LOSS"):
+                sell_shares = round(float(act_obj.get("sell_shares") or act_obj.get("current_size") or 0.0), 2)
+                if sell_shares < 1.0:
+                    return False, f"Jumlah shares jual terlalu kecil ({sell_shares}).", None
+                raw_px = float(act_obj.get("target_price") or act_obj.get("best_bid") or 0.0)
+                sell_px = round_to_tick(max(0.02, min(0.99, raw_px)), tick_sz)
+                post_only = bool(act_obj.get("post_only", False)) if act == "TAKE_PROFIT" else False
+                proceeds = round(sell_shares * sell_px, 2)
+                est_pnl = round((sell_px - float(act_obj.get("avg_price") or 0.0)) * sell_shares, 2)
+
+                if mode == "live":
+                    if not self.live_client.connected:
+                        ok_c, msg_c = self.live_client.connect()
+                        if not ok_c:
+                            return False, f"Wallet LIVE belum terhubung: {msg_c}", None
+                    if self.geoblock.get("blocked"):
+                        return False, f"Geo-blocked oleh Polymarket ({self.geoblock.get('country')}).", None
+                    try:
+                        resp = self.live_client.place_sell_order(
+                            token_id=aid,
+                            price=sell_px,
+                            size=sell_shares,
+                            post_only=post_only,
+                        )
+                        oid = resp["order_id"]
+                        clob_st = resp.get("status", "OPEN")
+                        is_filled = clob_st in ("MATCHED", "FILLED")
+                    except Exception as exc:
+                        self._log("ERROR", f"[LIVE {act} GAGAL] {title}: {exc}", category="ORDER", detail={"asset_id": aid, "error": str(exc)})
+                        return False, f"Gagal kirim order SELL ({act}): {exc}", None
+                else:
+                    oid = f"paper-sell-{int(time.time() * 1000)}"
+                    is_filled = not post_only
+                    if is_filled:
+                        self.paper_balance_usd = round(self.paper_balance_usd + proceeds, 4)
+
+                rec = {
+                    "order_id": oid,
+                    "mode": mode,
+                    "source": f"{source}_{act.lower()}",
+                    "order_style": "maker_post_only" if post_only else "limit_instant",
+                    "post_only": post_only,
+                    "day_utc": _today_utc(),
+                    "created_ts": time.time(),
+                    "created_at_wib": _wib_now_str(),
+                    "event_title": title,
+                    "url": act_obj.get("url") or "",
+                    "icao": act_obj.get("icao") or "-",
+                    "bracket": outcome,
+                    "action": f"SELL ({act})",
+                    "token_id": aid,
+                    "price": sell_px,
+                    "shares": sell_shares,
+                    "cost_usd": proceeds,
+                    "est_profit_usd": est_pnl,
+                    "status": "FILLED" if is_filled else "OPEN",
+                }
+                if is_filled:
+                    rec["filled_at_wib"] = _wib_now_str()
+                    self.trade_history.insert(0, rec)
+                else:
+                    self.open_orders.insert(0, rec)
+                self.position_action_cooldowns[aid] = time.time()
+                msg = (
+                    f"[{mode.upper()} {act} · {'TERISI' if is_filled else 'OPEN MAKER'}] "
+                    f"{title} ({outcome}) | Jual {sell_shares:.2f} sh @ ${sell_px:.3f} (Nilai ${proceeds:.2f}, Est. Realized PnL {est_pnl:+.2f})"
+                )
+                self._log("ORDER", msg, category="ORDER", detail=rec)
+                if mode == "live":
+                    self.live_client.refresh_balance()
+                    self.get_portfolio(force=True)
+                self._save_state()
+                return True, msg, rec
+
+            if act == "ADD_POSITION":
+                add_usd = float(act_obj.get("add_usd") or 0.0)
+                max_limit = float(act_obj.get("max_limit_price") or act_obj.get("best_ask") or 0.0)
+                best_ask = float(act_obj.get("best_ask") or max_limit)
+                if add_usd < 5.0 or best_ask <= 0.05 or best_ask > 0.985:
+                    return False, f"ADD_POSITION tidak valid (add_usd=${add_usd:.2f}, ask=${best_ask:.3f}).", None
+
+                # Cek Saldo & Global Exposure Cap 80%
+                if mode == "live":
+                    if not self.live_client.connected:
+                        ok_c, msg_c = self.live_client.connect()
+                        if not ok_c:
+                            return False, f"Wallet LIVE belum terhubung: {msg_c}", None
+                    if self.geoblock.get("blocked"):
+                        return False, f"Geo-blocked oleh Polymarket ({self.geoblock.get('country')}).", None
+                    self.live_client.refresh_balance()
+                    avail_bal = float(self.live_client.usdc_balance or 0.0)
+                    bankroll_base = min(float(self.config.get("capital_usd") or 100.0), avail_bal + self._current_open_exposure_usd())
+                else:
+                    avail_bal = float(self.paper_balance_usd)
+                    bankroll_base = float(self.config.get("capital_usd") or 100.0)
+
+                max_exp_pct = float(self.config.get("max_exposure_pct") or 80.0)
+                cur_exp = self._current_open_exposure_usd()
+                rem_exp = max(0.0, round(bankroll_base * (max_exp_pct / 100.0) - cur_exp, 2))
+                buy_usd = round(min(add_usd, avail_bal, rem_exp), 2)
+                if buy_usd < 5.0:
+                    return False, f"Dana/kuota eksposur global tidak cukup untuk ADD (${buy_usd:.2f} < $5).", None
+
+                order_style = self.config.get("order_style", "limit_instant")
+                post_only = (order_style == "maker_post_only")
+                exec_px = round_to_tick(
+                    min(max_limit, max(0.05, best_ask - tick_sz)) if post_only else min(max_limit, 0.985, best_ask),
+                    tick_sz,
+                )
+                shares = round(buy_usd / exec_px, 2)
+                if shares < 5.0:
+                    return False, f"Ukuran ADD {shares:.2f} shares < minimum Polymarket (5 shares).", None
+                actual_cost = round(shares * exec_px, 2)
+                est_profit = round(shares * (1.0 - exec_px), 2)
+
+                if mode == "live":
+                    try:
+                        resp = self.live_client.place_buy_order(
+                            token_id=aid,
+                            price=exec_px,
+                            size=shares,
+                            neg_risk=bool(act_obj.get("neg_risk", True)),
+                            post_only=post_only,
+                        )
+                        oid = resp["order_id"]
+                        clob_st = resp.get("status", "OPEN")
+                        is_filled = clob_st in ("MATCHED", "FILLED")
+                    except Exception as exc:
+                        self._log("ERROR", f"[LIVE ADD GAGAL] {title}: {exc}", category="ORDER", detail={"asset_id": aid, "error": str(exc)})
+                        return False, f"Gagal kirim order ADD_POSITION: {exc}", None
+                else:
+                    oid = f"paper-add-{int(time.time() * 1000)}"
+                    is_filled = not post_only
+                    self.paper_balance_usd = round(max(0.0, self.paper_balance_usd - actual_cost), 4)
+
+                rec = {
+                    "order_id": oid,
+                    "mode": mode,
+                    "source": f"{source}_add",
+                    "order_style": order_style,
+                    "post_only": post_only,
+                    "day_utc": _today_utc(),
+                    "created_ts": time.time(),
+                    "created_at_wib": _wib_now_str(),
+                    "event_title": title,
+                    "url": act_obj.get("url") or "",
+                    "icao": act_obj.get("icao") or "-",
+                    "bracket": outcome,
+                    "action": "ADD BUY",
+                    "token_id": aid,
+                    "price": exec_px,
+                    "shares": shares,
+                    "cost_usd": actual_cost,
+                    "est_profit_usd": est_profit,
+                    "status": "FILLED" if is_filled else "OPEN",
+                }
+                if is_filled:
+                    rec["filled_at_wib"] = _wib_now_str()
+                    self.trade_history.insert(0, rec)
+                else:
+                    self.open_orders.insert(0, rec)
+                self.position_action_cooldowns[aid] = time.time()
+                msg = (
+                    f"[{mode.upper()} ADD_POSITION · {'TERISI' if is_filled else 'OPEN'}] "
+                    f"{title} ({outcome}) | Tambah {shares:.2f} sh @ ${exec_px:.3f} (Modal +${actual_cost:.2f}, Est. Profit +${est_profit:.2f})"
+                )
+                self._log("ORDER", msg, category="ORDER", detail=rec)
+                if mode == "live":
+                    self.live_client.refresh_balance()
+                    self.get_portfolio(force=True)
+                self._save_state()
+                return True, msg, rec
+
+            return False, f"Aksi posisi tidak dikenal: {act}", None
+
     def run_single_tick(self, trigger: str = "daemon_24x7") -> Dict[str, Any]:
         """
         Jalankan 1 siklus lengkap:
-          1. Scan live SEMUA kota aktif (METAR + Ensemble ECMWF/GFS + CLOB Orderbook + Gemini 4 + 8-Gate Firewall)
-          2. Reconcile open orders (cek fill / auto-cancel TTL 15 menit)
-          3. Eksekusi otomatis pick yang LOLOS 8-Gate Firewall jika `auto_enabled=True` & `kill_switch=False`
-          4. Rekam audit log terstruktur (SCAN, GEMINI, FIREWALL, DECISION, ORDER, ERROR)
+          1. Scan live SEMUA kota aktif (METAR + Ensemble ECMWF/GFS + CLOB Orderbook)
+          2. Kumpulkan Posisi Aktif + Open Orders + PnL & perkaya dengan telemetri cuaca live
+          3. Audit Gemini 4 Carbon sebagai Portfolio Manager (top_picks baru + position_actions TP/SL/ADD/HOLD)
+          4. Reconcile open orders (cek fill / auto-cancel TTL 15 menit)
+          5. Eksekusi otomatis pick baru & aksi TP/SL/ADD yang lolos Rem Besi
+          6. Rekam audit log terstruktur (SCAN, GEMINI, PORTFOLIO_AI, FIREWALL, DECISION, ORDER, ERROR)
         """
         if not self._tick_lock.acquire(blocking=False):
             return {"ok": False, "skipped": True, "reason": "Siklus scan sedang berjalan."}
@@ -1164,10 +1596,14 @@ class WeatherAutoTrader:
             model = str(self.config.get("model") or "gemini-4-carbon")
 
             dataset = wb.collect_weather_intelligence(max_events=max_events, budget_usd=eff_cap)
+            portfolio_ctx = self.build_portfolio_context_for_gemini(dataset, force_audit=(trigger != "daemon_24x7"))
             gemini_enabled = bool(os.environ.get("GEMINI_API_KEY", "").strip())
-            gemini_res = wb.call_gemini_analyzer(dataset, model=model) if gemini_enabled else None
+            gemini_res = (
+                wb.call_gemini_analyzer(dataset, model=model, portfolio_context=portfolio_ctx)
+                if gemini_enabled else None
+            )
 
-            # Audit log hasil Gemini & error API (jika ada)
+            # Audit log hasil Gemini, penolakan 8-Gate, dan keputusan Manajer Posisi
             if gemini_res and gemini_res.get("error"):
                 self._log(
                     "ERROR",
@@ -1177,21 +1613,29 @@ class WeatherAutoTrader:
                 )
             elif gemini_res:
                 rej_picks = gemini_res.get("rejected_picks") or []
-                if rej_picks:
+                rej_pos = gemini_res.get("rejected_position_actions") or []
+                pos_acts = gemini_res.get("position_actions") or []
+                if rej_picks or rej_pos:
                     self._log(
                         "FIREWALL",
-                        f"8-Gate Firewall memblokir {len(rej_picks)} kandidat berisiko pada siklus #{self.tick_count + 1}.",
+                        f"Firewall memblokir {len(rej_picks)} kandidat baru & {len(rej_pos)} aksi posisi pada siklus #{self.tick_count + 1}.",
                         category="FIREWALL",
-                        detail={"rejected_picks": rej_picks, "model_used": gemini_res.get("model_used")},
+                        detail={
+                            "rejected_picks": rej_picks,
+                            "rejected_position_actions": rej_pos,
+                            "model_used": gemini_res.get("model_used"),
+                        },
                     )
                 if not gemini_res.get("skipped_gemini"):
                     self._log(
                         "DECISION",
-                        f"Audit Gemini ({gemini_res.get('model_used', model)}): {len(gemini_res.get('top_picks') or [])} lolos 8-Gate, {len(rej_picks)} ditolak.",
+                        f"Audit Gemini ({gemini_res.get('model_used', model)}): {len(gemini_res.get('top_picks') or [])} peluang baru, "
+                        f"{len(pos_acts)} keputusan posisi aktif ({sum(1 for a in pos_acts if a.get('action') != 'HOLD')} aksi TP/SL/ADD).",
                         category="GEMINI",
                         detail={
                             "model_used": gemini_res.get("model_used"),
                             "mature_audited_count": gemini_res.get("mature_audited_count"),
+                            "positions_audited_count": gemini_res.get("positions_audited_count"),
                             "summary_id": gemini_res.get("summary_id"),
                             "top_picks": [
                                 {
@@ -1205,6 +1649,7 @@ class WeatherAutoTrader:
                                 }
                                 for p in (gemini_res.get("top_picks") or [])
                             ],
+                            "position_actions": pos_acts,
                         },
                     )
 
@@ -1220,10 +1665,30 @@ class WeatherAutoTrader:
             self._reconcile_open_orders(live_asks)
 
             top_picks = (gemini_res or {}).get("top_picks") or []
+            pos_actions = (gemini_res or {}).get("position_actions") or []
             executed: List[Dict[str, Any]] = []
             skipped_reasons: List[str] = []
 
             if self.config.get("auto_enabled") and not self.config.get("kill_switch"):
+                # Prioritas 1: Eksekusi Manajemen Posisi Aktif (STOP_LOSS -> TAKE_PROFIT -> ADD_POSITION)
+                if self.config.get("auto_manage_positions", True):
+                    prio_order = {"STOP_LOSS": 0, "TAKE_PROFIT": 1, "ADD_POSITION": 2, "HOLD": 3}
+                    for pa in sorted(pos_actions, key=lambda x: prio_order.get(x.get("action", "HOLD"), 9)):
+                        if pa.get("action") == "HOLD":
+                            continue
+                        ok_pa, msg_pa, rec_pa = self.execute_position_action(pa, source="auto")
+                        if ok_pa and rec_pa:
+                            executed.append(rec_pa)
+                        else:
+                            skipped_reasons.append(f"{pa.get('action')} {pa.get('title', '')[:30]}: {msg_pa}")
+                            self._log(
+                                "WARN",
+                                f"Aksi posisi {pa.get('action')} tidak dieksekusi ({pa.get('title')}): {msg_pa}",
+                                category="DECISION",
+                                detail={"action": pa.get("action"), "asset_id": pa.get("asset_id"), "reason": msg_pa},
+                            )
+
+                # Prioritas 2: Eksekusi Peluang Baru yang lolos 8-Gate Firewall
                 for p in top_picks:
                     ok_ex, msg_ex, rec = self.execute_pick(p, source="auto")
                     if ok_ex and rec:
@@ -1261,6 +1726,7 @@ class WeatherAutoTrader:
                     "mature_events_count": dataset.get("mature_events_count", 0),
                     "high_prob_bets_count": dataset.get("high_prob_bets_count", 0),
                     "top_picks_count": len(top_picks),
+                    "position_actions_count": len(pos_actions),
                     "executed_count": len(executed),
                     "skipped_reasons": skipped_reasons[:10],
                     "gemini_skipped_cost_saver": bool((gemini_res or {}).get("skipped_gemini")),
@@ -1276,7 +1742,7 @@ class WeatherAutoTrader:
             ev_n = dataset.get("events_analyzed", 0)
             self._log(
                 "INFO",
-                f"Siklus #{self.tick_count} ({trigger}): {ev_n} kota dipindai (matang: {mat}, detektor: {dataset.get('high_prob_bets_count', 0)}), "
+                f"Siklus #{self.tick_count} ({trigger}): {ev_n} kota dipindai (matang: {mat}, posisi diaudit: {len(pos_actions)}), "
                 f"lolos 8-Gate: {len(top_picks)}, eksekusi: {len(executed)} ({self.last_tick_duration_sec}s).",
                 category="SCAN",
                 detail=self.last_scan_summary,
@@ -1340,6 +1806,8 @@ class WeatherAutoTrader:
 
             if "auto_enabled" in patch:
                 self.config["auto_enabled"] = bool(patch["auto_enabled"])
+            if "auto_manage_positions" in patch:
+                self.config["auto_manage_positions"] = bool(patch["auto_manage_positions"])
             if "kill_switch" in patch:
                 self.config["kill_switch"] = bool(patch["kill_switch"])
             if "order_style" in patch:
@@ -1365,8 +1833,8 @@ class WeatherAutoTrader:
             self._log(
                 "INFO",
                 f"Konfigurasi diperbarui: mode={self.config['mode'].upper()}, auto={self.config['auto_enabled']}, "
-                f"order={self.config['order_style']}, kota={ev_lbl}, modal=${self.config['capital_usd']:.0f}, "
-                f"max_exp={self.config['max_exposure_pct']:.0f}%, interval={int(self.config['scan_interval_sec']/60)}m.",
+                f"manage_pos={self.config['auto_manage_positions']}, order={self.config['order_style']}, kota={ev_lbl}, "
+                f"modal=${self.config['capital_usd']:.0f}, max_exp={self.config['max_exposure_pct']:.0f}%.",
                 category="CONFIG",
                 detail=dict(self.config),
             )

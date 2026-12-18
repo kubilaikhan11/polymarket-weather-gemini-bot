@@ -284,6 +284,12 @@
               <option value="maker_post_only">Maker Post-Only (0% Fee)</option>
             </select>
           </label>
+          <label class="muted">Auto TP/SL/Add:
+            <select id="sel-auto-manage">
+              <option value="1">ON (Auto 24/7)</option>
+              <option value="0">OFF (Saran Saja)</option>
+            </select>
+          </label>
           <label class="muted">Maks Eksposur (%):
             <input id="inp-max-exp" type="number" min="10" max="95" step="5" value="80" style="width:64px" />
           </label>
@@ -335,10 +341,11 @@
       </section>
 
       <section id="gemini-section" class="card">
-        <h2>Saran Pembelian Terverifikasi — Gemini 4 + 8-Gate Firewall (Sizing &amp; Likuiditas)</h2>
-        <div id="gemini-summary" class="banner">Sedang menarik data METAR resmi, Ensemble 3 Model (ECMWF + GFS + Best Match), orderbook Bid/Ask CLOB, lalu diaudit oleh Gemini 4 Carbon...</div>
+        <h2>Saran Peluang Baru &amp; Manajer Posisi Aktif — Gemini 4 + 8-Gate Firewall</h2>
+        <div id="gemini-summary" class="banner">Sedang menarik data METAR resmi, Ensemble 3 Model (ECMWF + GFS + Best Match), orderbook Bid/Ask CLOB, serta posisi aktif Anda lalu diaudit oleh Gemini 4 Carbon...</div>
         <div id="gemini-picks"></div>
         <div id="gemini-rejected"></div>
+        <div id="gemini-pos-actions" style="margin-top:12px"></div>
       </section>
 
       <section id="detector-section" class="card">
@@ -398,6 +405,8 @@
             <div id="pos-sum-red" class="stat-val mono">-</div>
           </div>
         </div>
+
+        <div id="tab-pos-ai-box" style="margin-bottom:14px"></div>
 
         <div class="table-wrap">
           <table>
@@ -786,6 +795,7 @@
         }
       }
       window._lastTopPicks = picks;
+      renderPositionActions(d.gemini_analysis);
 
       // Render Deterministic Lock-In Detector (menggunakan alokasi % modal & likuiditas 2 arah!)
       const detEl = document.getElementById("detector-list");
@@ -926,7 +936,8 @@
       }
 
       document.getElementById("bot-exp").textContent = `$${fmt(st.current_exposure_usd, 2)} · ${st.today_trades_count}/${cfg.max_daily_trades} tx`;
-      document.getElementById("bot-exp-sub").textContent = `Batas Eksposur ${fmt(cfg.max_exposure_pct, 0)}% · Anti-Double-Buy`;
+      const autoMgrTxt = cfg.auto_manage_positions !== false ? "Auto TP/SL/Add ON" : "TP/SL/Add Saran";
+      document.getElementById("bot-exp-sub").textContent = `Batas Eksposur ${fmt(cfg.max_exposure_pct, 0)}% · Cap Kota 50% · ${autoMgrTxt}`;
 
       document.getElementById("bot-tick").textContent = `#${st.tick_count} (${fmtCountdown(st.next_tick_in_sec || 0)})`;
       const sm = st.last_scan_summary || {};
@@ -949,6 +960,7 @@
 
       if (!botCfgHydrated) {
         document.getElementById("sel-order-style").value = cfg.order_style || "limit_instant";
+        document.getElementById("sel-auto-manage").value = cfg.auto_manage_positions !== false ? "1" : "0";
         document.getElementById("inp-max-exp").value = cfg.max_exposure_pct || 80;
         document.getElementById("inp-interval-min").value = Math.round((cfg.scan_interval_sec || 300) / 60);
         if (cfg.capital_usd) document.getElementById("inp-cap").value = cfg.capital_usd;
@@ -1005,6 +1017,104 @@
       await botPost("/api/bot/cancel-order", { order_id: oid });
     };
 
+    function renderPositionActions(ga) {
+      const box1 = document.getElementById("gemini-pos-actions");
+      const box2 = document.getElementById("tab-pos-ai-box");
+      if (!box1 || !box2) return;
+      const acts = (ga && Array.isArray(ga.position_actions)) ? ga.position_actions : [];
+      const rejs = (ga && Array.isArray(ga.rejected_position_actions)) ? ga.rejected_position_actions : [];
+      window._lastPosActions = acts;
+
+      if (!acts.length && !rejs.length) {
+        box1.innerHTML = "";
+        box2.innerHTML = `<div class="muted" style="font-size:13px">Manajer Posisi Gemini 4 akan menampilkan rekomendasi <strong>HOLD / TAKE PROFIT / STOP LOSS / ADD POSITION</strong> di sini setelah siklus audit posisi aktif berjalan.</div>`;
+        return;
+      }
+
+      const cardsHtml = acts.map((a, idx) => {
+        const act = String(a.action || "HOLD").toUpperCase();
+        const badgeCls = act === "STOP_LOSS" ? "err" : (act === "TAKE_PROFIT" || act === "ADD_POSITION" ? "ok" : "");
+        const btnCls = act === "STOP_LOSS" ? "danger sm" : (act === "TAKE_PROFIT" ? "warn-btn sm" : "primary sm");
+        const borderCol = act === "STOP_LOSS" ? "var(--error)" : (act === "TAKE_PROFIT" ? "var(--ok)" : (act === "ADD_POSITION" ? "var(--primary)" : "var(--border)"));
+
+        let detailLine = "";
+        let btnLabel = "";
+        if (act === "TAKE_PROFIT" || act === "STOP_LOSS") {
+          const orderTypeTxt = a.post_only ? "Maker Post-Only" : "Limit Instant";
+          const estCls = pnlCls(a.est_realized_pnl_usd);
+          detailLine = `Jual <strong>${fmt(a.sell_pct, 0)}%</strong> (${fmt(a.sell_shares, 2)} sh) @ <strong>$${fmt(a.target_price, 3)}</strong> (${orderTypeTxt}) · Est. Realized PnL: <strong class="${estCls}">${fmtSignedUsd(a.est_realized_pnl_usd, 2)}</strong>`;
+          btnLabel = act === "TAKE_PROFIT" ? `Eksekusi TP (${fmt(a.sell_pct, 0)}%)` : `Eksekusi SL Darurat`;
+        } else if (act === "ADD_POSITION") {
+          detailLine = `Tambah <strong>+$${fmt(a.add_usd, 2)}</strong> (${fmt(a.shares_to_add, 1)} sh, Limit &le; $${fmt(a.max_limit_price, 3)}) · Total Pasca-Add: <strong>$${fmt(a.post_add_total_usd, 2)}</strong> / Cap Kota ${fmt(a.max_event_cap_pct, 0)}% ($${fmt(a.max_event_cap_usd, 0)})`;
+          btnLabel = `Tambah Posisi (+$${fmt(a.add_usd, 2)})`;
+        } else {
+          detailLine = `Pertahankan posisi (HOLD) · Win Prob: <strong>${fmt(a.win_probability_pct, 1)}%</strong> · Profit Terkunci: ${fmt(a.profit_captured_pct, 1)}%`;
+        }
+
+        const actionBtn = act !== "HOLD"
+          ? `<button class="${btnCls}" type="button" onclick="executePosAction(${idx})">${btnLabel}</button>`
+          : `<span class="badge">HOLD (Aman)</span>`;
+
+        const unrCls = pnlCls(a.unrealized_pnl_usd);
+        return `
+          <div class="card" style="background:var(--bg);margin-bottom:10px;border-left:4px solid ${borderCol}">
+            <div class="pick-head">
+              <div>
+                <span class="badge ${badgeCls}">${escHtml(act.replace(/_/g, " "))}</span>
+                <span class="badge mono">${escHtml(a.icao || "-")} · Outcome: ${escHtml(a.outcome || "-")}</span>
+                <span class="badge mono">Urgensi: ${escHtml(a.urgency || "LOW")}</span>
+                <span class="badge mono">Prob ${fmt(a.win_probability_pct, 1)}%</span>
+                <h2 style="margin-top:6px;font-size:15px">${escHtml(a.title || "-")}</h2>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                ${actionBtn}
+                ${a.url ? `<a class="btn-link" href="${escHtml(a.url)}" target="_blank" rel="noopener">Polymarket &rarr;</a>` : ""}
+              </div>
+            </div>
+            <div class="muted mono" style="font-size:12.5px;margin:6px 0">
+              Posisi: ${fmt(a.current_size, 2)} sh · Avg $${fmt(a.avg_price, 3)} · Bid $${fmt(a.best_bid, 3)} / Ask $${fmt(a.best_ask, 3)} · Modal $${fmt(a.cost_usd, 2)} · PnL <strong class="${unrCls}">${fmtSignedUsd(a.unrealized_pnl_usd, 4)}</strong> (${fmt(a.profit_captured_pct, 1)}% terkunci)
+            </div>
+            <div style="font-size:13px;margin-bottom:6px">${detailLine}</div>
+            <div style="font-size:13px"><strong>Analisa Manajer Posisi Gemini 4:</strong> ${escHtml(a.reasoning_id || "-")}</div>
+          </div>
+        `;
+      }).join("");
+
+      const rejsHtml = rejs.length
+        ? `<div class="rej-box" style="margin-top:8px">
+            <strong class="err">Risk Firewall Memblokir ${rejs.length} Aksi Posisi:</strong>
+            <ul style="margin:6px 0 0;padding-left:18px">
+              ${rejs.map((r) => `<li><strong>[${escHtml(r.action || "-")}] ${escHtml(r.title || "-")}</strong> — ${escHtml(r.reject_reason || "-")}</li>`).join("")}
+            </ul>
+          </div>`
+        : "";
+
+      const fullHtml = `
+        <div style="margin-top:10px">
+          <div style="font-weight:700;font-size:14px;margin-bottom:8px">Keputusan Manajer Posisi Gemini 4 (${acts.length} posisi diaudit · Prioritas: SL &rarr; TP &rarr; ADD)</div>
+          ${cardsHtml}
+          ${rejsHtml}
+        </div>
+      `;
+      box1.innerHTML = fullHtml;
+      box2.innerHTML = fullHtml;
+    }
+
+    window.executePosAction = async function(idx) {
+      const a = (window._lastPosActions || [])[idx];
+      if (!a || a.action === "HOLD") return;
+      const modeLbl = (botStatus && botStatus.config && botStatus.config.mode === "live") ? "LIVE (UANG ASLI)" : "PAPER (SIMULASI)";
+      let extra = "";
+      if (a.action === "ADD_POSITION") {
+        extra = `Tambah +$${fmt(a.add_usd, 2)} (Limit <= $${fmt(a.max_limit_price, 3)}, Total Pasca-Add $${fmt(a.post_add_total_usd, 2)})`;
+      } else {
+        extra = `Jual ${fmt(a.sell_pct, 0)}% (${fmt(a.sell_shares, 2)} sh) @ Limit $${fmt(a.target_price, 3)}`;
+      }
+      if (!confirm(`Konfirmasi Eksekusi ${a.action} [${modeLbl}]:\n${a.title} (${a.outcome})\n${extra}?`)) return;
+      await botPost("/api/bot/execute-position-action", { action_obj: a });
+      loadPortfolio(true);
+    };
+
     document.getElementById("btn-bot-toggle").addEventListener("click", async () => {
       if (!botStatus) return;
       const cfg = botStatus.config || {};
@@ -1033,6 +1143,7 @@
 
     document.getElementById("btn-bot-save").addEventListener("click", async () => {
       const style = document.getElementById("sel-order-style").value;
+      const autoManage = document.getElementById("sel-auto-manage").value === "1";
       const maxExp = Number(document.getElementById("inp-max-exp").value || 80);
       const intMin = Number(document.getElementById("inp-interval-min").value || 5);
       const cap = Number(document.getElementById("inp-cap").value || 100);
@@ -1041,6 +1152,7 @@
       const model = document.getElementById("inp-model").value || "gemini-4-carbon";
       await botPost("/api/bot/config", {
         order_style: style,
+        auto_manage_positions: autoManage,
         max_exposure_pct: maxExp,
         scan_interval_sec: Math.max(120, Math.round(intMin * 60)),
         capital_usd: cap,

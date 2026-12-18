@@ -1550,15 +1550,217 @@ def _strip_internal_event_fields(ev: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def call_gemini_analyzer(dataset: Dict[str, Any], model: str = "gemini-4-carbon") -> Optional[Dict[str, Any]]:
+def validate_position_actions(
+    parsed: Dict[str, Any],
+    portfolio_context: Optional[Dict[str, Any]],
+    dataset: Dict[str, Any],
+    min_win_prob_pct: float = 98.5,
+) -> Dict[str, Any]:
     """
-    Focused Veto Auditor & Cost Saver:
-    - Hanya mengirim kota yang sudah berada di Jendela Matang (Highest >=14:00 lokal,
-      Lowest >=18:00 lokal, atau Lock Matematis 24j) DAN memiliki bracket likuid yang masih menguntungkan.
-    - Jika 0 kandidat matang, LEWATI panggilan Gemini API (hemat 100% kuota API!).
-    - Mengirim `metar_raw_last3` (arah angin, gust, awan, QNH), profil awan/angin/tekanan sisa jam,
-      2-sided orderbook liquidity (`best_bid`, `spread`, `bid_depth_5c_usd`), dan 3 model ensemble
-      (ECMWF + GFS + Best Match) agar Gemini 4 Carbon bertindak sebagai Veto Auditor.
+    Deterministic Risk Firewall untuk keputusan Manajer Posisi Gemini (HOLD / TAKE_PROFIT / STOP_LOSS / ADD_POSITION):
+      - TAKE_PROFIT : wajib profit (best_bid > avg_price) DAN (best_bid >= $0.985 ATAU profit_captured_pct >= 75%).
+      - STOP_LOSS   : wajib sedang rugi (best_bid < avg_price), bukan Math Lock menang, dan best_bid >= $0.03.
+      - ADD_POSITION: anti-martingale (wajib win_prob >= 98.5%, lolos spread/bid/EV, tidak ada ancaman cuaca),
+                      dibatasi Cap Kumulatif Per-Kota maks 50% (Math Lock / Pasca-Sunset / Malam) atau 25% (Pra-Sunset).
+      - HOLD        : default aman.
+    """
+    pos_list = (portfolio_context or {}).get("active_positions") or []
+    pos_by_aid = {str(p.get("asset_id") or ""): p for p in pos_list if p.get("asset_id")}
+    pos_by_title = {(p.get("title") or "").strip().lower(): p for p in pos_list}
+    total_bankroll = float((portfolio_context or {}).get("total_bankroll_usd") or dataset.get("budget_usd") or 100.0)
+
+    verified_actions: List[Dict[str, Any]] = []
+    rejected_actions: List[Dict[str, Any]] = []
+    seen_aids = set()
+
+    for raw_a in (parsed.get("position_actions") or []):
+        aid_req = str(raw_a.get("asset_id") or "").strip()
+        title_req = (raw_a.get("title") or "").strip().lower()
+        pos = pos_by_aid.get(aid_req) or pos_by_title.get(title_req)
+        if pos is None:
+            rejected_actions.append({
+                "title": raw_a.get("title"),
+                "action": raw_a.get("action"),
+                "reject_reason": "Posisi tidak ditemukan pada daftar posisi aktif live (kemungkinan halusinasi).",
+            })
+            continue
+
+        aid = str(pos.get("asset_id") or "")
+        if aid in seen_aids:
+            continue
+        seen_aids.add(aid)
+
+        act = str(raw_a.get("action") or "HOLD").strip().upper()
+        if act not in ("HOLD", "TAKE_PROFIT", "STOP_LOSS", "ADD_POSITION"):
+            act = "HOLD"
+
+        avg_px = float(pos.get("avg_price") or 0.0)
+        best_bid = float(pos.get("best_bid") or pos.get("current_price") or 0.0)
+        best_ask = float(pos.get("best_ask") or pos.get("current_price") or 0.0)
+        spread = float(pos.get("bid_ask_spread") if pos.get("bid_ask_spread") is not None else max(0.0, best_ask - best_bid))
+        bid_depth_5c = float(pos.get("bid_depth_5c_usd") or 0.0)
+        ask_safe_liq = float(pos.get("ask_safe_liq_usd") or 0.0)
+        ask_safe_limit = float(pos.get("ask_safe_limit") or min(0.985, best_ask + 0.02))
+        cur_size = float(pos.get("current_size") or 0.0)
+        cur_cost = float(pos.get("cost_usd") or 0.0)
+        unr_pnl = float(pos.get("unrealized_pnl_usd") or 0.0)
+        prof_cap_pct = float(pos.get("profit_captured_pct") or 0.0)
+        tick_sz = float(pos.get("tick_size") or 0.01)
+        is_math_won = bool(pos.get("is_math_lock_won"))
+        is_after_ss = bool(pos.get("is_after_sunset"))
+        kind = str(pos.get("kind") or "highest")
+        local_hr = float(pos.get("local_hour") or 0.0)
+        reasoning = str(raw_a.get("reasoning_id") or "")
+        urgency = str(raw_a.get("urgency") or "LOW").upper()
+        try:
+            ai_prob = float(raw_a.get("win_probability_pct") or 0.0)
+        except (TypeError, ValueError):
+            ai_prob = 0.0
+
+        base_rec = {
+            "asset_id": aid,
+            "title": pos.get("title"),
+            "outcome": pos.get("outcome"),
+            "url": pos.get("url"),
+            "icao": pos.get("icao") or "-",
+            "action": act,
+            "urgency": urgency,
+            "current_size": round(cur_size, 4),
+            "avg_price": round(avg_px, 4),
+            "best_bid": round(best_bid, 4),
+            "best_ask": round(best_ask, 4),
+            "cost_usd": round(cur_cost, 2),
+            "unrealized_pnl_usd": round(unr_pnl, 4),
+            "profit_captured_pct": round(prof_cap_pct, 1),
+            "win_probability_pct": round(ai_prob, 1),
+            "tick_size": tick_sz,
+            "neg_risk": bool(pos.get("neg_risk", True)),
+            "reasoning_id": reasoning,
+        }
+
+        if act == "HOLD":
+            verified_actions.append(base_rec)
+            continue
+
+        reasons_fail: List[str] = []
+
+        if act == "TAKE_PROFIT":
+            if best_bid <= avg_px:
+                reasons_fail.append(f"TP ditolak: posisi belum profit (best_bid ${best_bid:.3f} <= avg ${avg_px:.3f})")
+            if best_bid < 0.985 and prof_cap_pct < 75.0:
+                reasons_fail.append(
+                    f"TP terlalu dini: best_bid ${best_bid:.3f} < $0.985 dan profit terkunci baru {prof_cap_pct:.1f}% (< 75%)"
+                )
+            if cur_size < 1.0:
+                reasons_fail.append(f"Ukuran posisi terlalu kecil ({cur_size:.2f} shares)")
+            if bid_depth_5c < 2.0 and best_bid < 0.985:
+                reasons_fail.append(f"Likuiditas bid terlalu tipis (${bid_depth_5c:.2f}) untuk TP")
+            if reasons_fail:
+                rejected_actions.append({**base_rec, "reject_reason": " · ".join(reasons_fail)})
+                continue
+            try:
+                sell_pct = max(25.0, min(100.0, float(raw_a.get("sell_pct") or 100.0)))
+            except (TypeError, ValueError):
+                sell_pct = 100.0
+            instant_tp = best_bid >= 0.985
+            tgt_px = best_bid if instant_tp else max(best_bid, min(0.99, float(raw_a.get("target_price") or best_bid)))
+            verified_actions.append({
+                **base_rec,
+                "sell_pct": round(sell_pct, 0),
+                "sell_shares": round(cur_size * (sell_pct / 100.0), 4),
+                "target_price": round(tgt_px, 4),
+                "post_only": not instant_tp,
+                "est_realized_pnl_usd": round((tgt_px - avg_px) * cur_size * (sell_pct / 100.0), 2),
+            })
+            continue
+
+        if act == "STOP_LOSS":
+            if is_math_won:
+                reasons_fail.append("SL diblokir: posisi sudah LOCK MATEMATIS MENANG berdasarkan METAR resmi")
+            if best_bid >= avg_px:
+                reasons_fail.append(f"SL diblokir: posisi sedang profit (best_bid ${best_bid:.3f} >= avg ${avg_px:.3f})")
+            if best_bid < 0.03:
+                reasons_fail.append(f"SL diblokir: best_bid sudah terlalu rendah (${best_bid:.3f} < $0.03)")
+            if cur_size < 1.0:
+                reasons_fail.append(f"Ukuran posisi terlalu kecil ({cur_size:.2f} shares)")
+            if reasons_fail:
+                rejected_actions.append({**base_rec, "reject_reason": " · ".join(reasons_fail)})
+                continue
+            sl_limit = round(max(0.02, best_bid - 0.03), 4)
+            verified_actions.append({
+                **base_rec,
+                "sell_pct": 100.0,
+                "sell_shares": round(cur_size, 4),
+                "target_price": sl_limit,
+                "post_only": False,
+                "urgency": "HIGH",
+                "est_realized_pnl_usd": round((best_bid - avg_px) * cur_size, 2),
+            })
+            continue
+
+        if act == "ADD_POSITION":
+            if ai_prob < min_win_prob_pct:
+                reasons_fail.append(f"ADD ditolak (Anti-Martingale): probabilitas {ai_prob:.1f}% < {min_win_prob_pct:.1f}%")
+            if best_ask <= 0.05 or best_ask > 0.985:
+                reasons_fail.append(f"ADD ditolak: best_ask ${best_ask:.3f} di luar rentang aman ($0.05–$0.985)")
+            if not is_math_won:
+                if spread > 0.08:
+                    reasons_fail.append(f"ADD ditolak: spread terlalu lebar (${spread:.3f} > $0.08)")
+                if best_bid < 0.75:
+                    reasons_fail.append(f"ADD ditolak: best_bid ${best_bid:.3f} < $0.75 (kurang konsensus pasar)")
+                if bid_depth_5c < 10.0:
+                    reasons_fail.append(f"ADD ditolak: bid depth keluar 5¢ terlalu tipis (${bid_depth_5c:.1f} < $10)")
+            # Cek EV positif sederhana di atas breakeven ask + margin 0.8%
+            be_pct = best_ask * 100.0
+            if (ai_prob - be_pct) < 0.8:
+                reasons_fail.append(f"ADD ditolak: edge EV terlalu tipis (prob {ai_prob:.1f}% vs ask {be_pct:.1f}%)")
+
+            # Cap Kumulatif Per-Kota (Opsi 1B: maks 50% untuk Math Lock / Pasca-Sunset / Malam; 25% pra-sunset)
+            is_high_conf_window = is_math_won or is_after_ss or (kind == "lowest" and local_hr >= 18.0)
+            max_cap_pct = 0.50 if is_high_conf_window else 0.25
+            max_cap_usd = round(total_bankroll * max_cap_pct, 2)
+            rem_cap_usd = round(max(0.0, max_cap_usd - cur_cost), 2)
+            try:
+                req_add = float(raw_a.get("add_usd") or rem_cap_usd)
+            except (TypeError, ValueError):
+                req_add = rem_cap_usd
+            safe_add_usd = round(min(req_add, rem_cap_usd, ask_safe_liq if ask_safe_liq > 0 else req_add), 2)
+            if safe_add_usd < 5.0:
+                reasons_fail.append(
+                    f"ADD ditolak: ruang cap kota ({int(max_cap_pct*100)}% = ${max_cap_usd:.0f}, terpakai ${cur_cost:.2f}) "
+                    f"atau likuiditas ask (${ask_safe_liq:.2f}) tersisa ${safe_add_usd:.2f} < $5"
+                )
+            if reasons_fail:
+                rejected_actions.append({**base_rec, "reject_reason": " · ".join(reasons_fail)})
+                continue
+            verified_actions.append({
+                **base_rec,
+                "add_usd": safe_add_usd,
+                "max_limit_price": round(min(0.985, ask_safe_limit), 4),
+                "max_event_cap_pct": round(max_cap_pct * 100.0, 0),
+                "max_event_cap_usd": max_cap_usd,
+                "post_add_total_usd": round(cur_cost + safe_add_usd, 2),
+                "shares_to_add": round(safe_add_usd / best_ask, 2),
+            })
+
+    parsed["position_actions"] = verified_actions
+    parsed["rejected_position_actions"] = rejected_actions
+    return parsed
+
+
+def call_gemini_analyzer(
+    dataset: Dict[str, Any],
+    model: str = "gemini-4-carbon",
+    portfolio_context: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Focused Veto Auditor + Portfolio Manager (TP / SL / ADD / HOLD) & Cost Saver:
+    - Mengirim kota yang sudah berada di Jendela Matang (Highest >=14:00 lokal,
+      Lowest >=18:00 lokal, atau Lock Matematis 24j) DAN memiliki bracket likuid.
+    - Jika ada posisi aktif di `portfolio_context`, turut mengirim data posisi aktif, open order,
+      PnL sementara/kumulatif, dan telemetri METAR+ECMWF/GFS terbaru kota posisi tersebut agar
+      Gemini 4 Carbon bisa bertindak seperti trader manusia (HOLD / TAKE_PROFIT / STOP_LOSS / ADD_POSITION).
+    - Jika 0 kandidat matang DAN tidak ada posisi aktif yang perlu diaudit, LEWATI Gemini (hemat 100% kuota!).
     """
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
@@ -1569,34 +1771,50 @@ def call_gemini_analyzer(dataset: Dict[str, Any], model: str = "gemini-4-carbon"
         e for e in sorted(dataset["events"], key=lambda e: e.get("hours_remaining", 99))
         if (e.get("is_mature_window") or e.get("slug") in bet_slugs) and _event_has_tradable_bracket(e)
     ]
+    active_positions = (portfolio_context or {}).get("active_positions") or []
+    should_audit_positions = bool(active_positions) and bool((portfolio_context or {}).get("should_audit_positions", True))
 
-    if not mature_candidates and not dataset.get("high_prob_bets"):
+    if not mature_candidates and not dataset.get("high_prob_bets") and not should_audit_positions:
         return {
             "model_used": f"{model} (Hemat Kuota — Skip)",
             "skipped_gemini": True,
             "mature_audited_count": 0,
+            "positions_audited_count": 0,
             "summary_id": (
                 "Hemat Kuota API Aktif: Saat ini 0 kota berada di jendela matang (Highest ≥14:00 lokal / Lowest ≥18:00 lokal) "
-                "atau memiliki Lock Matematis dengan likuiditas ≥ $5 dan harga ≤ $0,985. "
+                "dengan likuiditas ≥ $5 dan belum ada perubahan signifikan pada posisi aktif. "
                 "Panggilan Gemini 4 Carbon dilewati otomatis — saran saat ini: TAHAN MODAL."
             ),
             "top_picks": [],
             "rejected_picks": [],
+            "position_actions": [],
+            "rejected_position_actions": [],
             "guard_min_prob_pct": 98.5,
         }
 
-    compact_payload = {
+    compact_payload: Dict[str, Any] = {
         "scanned_at_utc": dataset["scanned_at_utc"],
         "total_bankroll_usd": dataset["budget_usd"],
         "pre_detected_high_prob": dataset["high_prob_bets"][:25],
         "mature_candidates_only": [_strip_internal_event_fields(e) for e in mature_candidates[:25]],
     }
+    if portfolio_context:
+        compact_payload["portfolio_live"] = {
+            "account_summary": portfolio_context.get("account_summary") or {},
+            "active_positions": active_positions[:15],
+            "open_orders": (portfolio_context.get("open_orders") or [])[:15],
+        }
 
     prompt = (
-        "Kamu adalah Chief Quantitative Risk & Meteorological Veto Auditor untuk Polymarket Weather Markets.\n"
-        "MISI UTAMA: PELESTARIAN MODAL. `total_bankroll_usd` adalah TOTAL MODAL KESELURUHAN (JANGAN all-in 100% di 1 kota!).\n"
-        "Tugasmu BUKAN memaksakan rekomendasi, melainkan MENCARI RED-FLAG / ALASAN VETO pada kandidat matang di bawah ini!\n"
-        "Jika TIDAK ADA peluang yang benar-benar >= 98.5% dengan +EV kokoh dan likuiditas dua arah sehat, WAJIB kembalikan `\"top_picks\": []`.\n\n"
+        "Kamu adalah Chief Quantitative Trader, Portfolio Manager & Meteorological Veto Auditor untuk Polymarket Weather Markets.\n"
+        "MISI UTAMA: PELESTARIAN MODAL & PERTUMBUHAN KONSISTEN. `total_bankroll_usd` adalah TOTAL MODAL KESELURUHAN.\n"
+        "Kamu punya DUA tugas:\n"
+        "  (A) Evaluasi `mature_candidates_only` untuk PELUANG BARU (`top_picks`). Jika tidak ada yang >= 98.5% +EV & likuiditas 2 arah sehat, WAJIB `\"top_picks\": []`.\n"
+        "  (B) Jika ada `portfolio_live.active_positions`, bertindaklah seperti TRADER MANUSIA profesional untuk memutuskan aksi tiap posisi aktif (`position_actions`):\n"
+        "      - `HOLD` (DEFAULT! Jangan churning/over-trading karena fluktuasi 1-2¢ jika cuaca masih aman).\n"
+        "      - `TAKE_PROFIT`: HANYA jika posisi sudah profit DAN (`best_bid >= 0.985` ATAU `profit_captured_pct >= 75%`) agar modal cepat berputar ke kota lain.\n"
+        "      - `STOP_LOSS`: HANYA jika ada ANCAMAN METEOROLOGI NYATA (METAR terbaru atau 3 model ECMWF/GFS berbalik mengancam bracket!) dan posisi sedang rugi (`best_bid < avg_price`). JANGAN pernah SL posisi yang sudah Lock Matematis menang!\n"
+        "      - `ADD_POSITION`: Boleh tambah posisi (scale-in / double buy) HANYA jika keyakinan meteorologi >= 98.5% (mis. baru masuk pasca-sunset/malam/Lock Matematis atau harga dip sementara cuaca tetap kokoh), BUKAN martingale saat cuaca memburuk! Total kumulatif per 1 kota maks 50% total modal (pasca-sunset/malam/Math Lock) atau 25% (pra-sunset).\n\n"
         "ATURAN RESOLUSI, LIKUIDITAS 2 ARAH, POSITION SIZING & VETO METEOROLOGI WAJIB:\n"
         "1. Resolusi resmi: routine METAR `aviationweather.gov` (SPECI diabaikan), grup T+8 digit (0.1°C) mengalahkan body TT/DD, "
         "pembulatan half-up (16.5->17, -8.5->-8), resolve saat METAR pertama hari berikutnya terbit.\n"
@@ -1612,15 +1830,13 @@ def call_gemini_analyzer(dataset: Dict[str, Any], model: str = "gemini-4-carbon"
         "   - `LOWEST` BUY YES: Fokus jendela emas malam 18:00-23:59 lokal (sisa <= 6j), suhu malam & worst-case terdingin 3 model >= 2.2°C di atas minimum subuh, pasar >= $0.80.\n"
         "   - LOCK MATEMATIS 99.5%+ (24 jam): `metar_obs_max_rounded > hi` (highest BUY NO) atau `metar_obs_min_rounded < lo` (lowest BUY NO).\n"
         "4. MULTI-MODEL CONSENSUS (ECMWF + GFS + best_match): VETO jika `model_spread_c > 2.2°C`, atau jika ada bias model 2-3°C terhadap observasi METAR aktual!\n"
-        "5. LIKUIDITAS 2 ARAH & ANTI FAKE-ASK (WAJIB untuk non-Lock Matematis): Cek `yes_spread`/`no_spread`, `yes_best_bid`/`no_best_bid`, "
-        "dan `yes_bid_depth_5c_usd`/`no_bid_depth_5c_usd`. VETO jika `spread > $0.08`, `best_bid < $0.75`, atau `bid_depth_5c_usd < $10`!\n"
+        "5. LIKUIDITAS 2 ARAH & ANTI FAKE-ASK (WAJIB untuk non-Lock Matematis): VETO jika `spread > $0.08`, `best_bid < $0.75`, atau `bid_depth_5c_usd < $10`!\n"
         "6. SMART POSITION SIZING (% dari `total_bankroll_usd`, dibatasi likuiditas CLOB `safe_liq_usd`):\n"
-        "   - Lock Matematis: maks 40% total modal; Pasca-Sunset / Lowest Malam: maks 25%; Pra-Sunset Sore: maks 15%.\n"
-        "   - `recommended_buy_usd` = min(jatah %, safe_liq_usd). Wajib +EV (`win_probability_pct - safe_breakeven_pct >= 0.8%`).\n\n"
-        "Pilih 0 sampai 5 saran TERBAIK yang lolos semua Veto meteorologi, likuiditas 2 arah, dan +EV.\n"
+        "   - Beli pertama: Lock Matematis maks 40%; Pasca-Sunset / Lowest Malam maks 25%; Pra-Sunset maks 15%.\n"
+        "   - Tambah posisi (`ADD_POSITION`): total kumulatif 1 kota maks 50% (Math Lock / Pasca-Sunset / Malam) atau 25% (Pra-Sunset).\n\n"
         "Jawab HANYA dalam JSON ketat:\n"
         "{\n"
-        '  "summary_id": "ringkasan audit Veto pada kandidat matang (sebutkan red-flag awan/angin/tekanan/spread/bias model jika ada, 2-3 kalimat)",\n'
+        '  "summary_id": "ringkasan audit peluang baru & manajemen posisi aktif (sebutkan red-flag awan/angin/tekanan/spread/PnL jika ada, 2-3 kalimat)",\n'
         '  "top_picks": [\n'
         "    {\n"
         '      "rank": 1,\n'
@@ -1640,11 +1856,26 @@ def call_gemini_analyzer(dataset: Dict[str, Any], model: str = "gemini-4-carbon"
         '      "est_net_profit_usd": 1.04,\n'
         '      "risk_level": "Sangat Rendah | Rendah",\n'
         '      "reasoning_id": "analisis berbasis rawOb METAR, arah angin/awan/tekanan, 3 model ECMWF/GFS, likuiditas bid/ask & spread, dan alokasi % modal",\n'
-        '      "caution_id": "risiko sisa (pembulatan 0.5°, T-group, revisi COR, atau batas Limit Order)"\n'
+        '      "caution_id": "risiko sisa"\n'
+        "    }\n"
+        "  ],\n"
+        '  "position_actions": [\n'
+        "    {\n"
+        '      "asset_id": "persis seperti asset_id di portfolio_live.active_positions",\n'
+        '      "title": "persis seperti title posisi",\n'
+        '      "outcome": "Yes atau No",\n'
+        '      "action": "HOLD | TAKE_PROFIT | STOP_LOSS | ADD_POSITION",\n'
+        '      "urgency": "LOW | MEDIUM | HIGH",\n'
+        '      "target_price": 0.99,\n'
+        '      "sell_pct": 100,\n'
+        '      "add_usd": 0,\n'
+        '      "win_probability_pct": 99.0,\n'
+        '      "reasoning_id": "alasan trader manusia berbasis METAR terbaru, prakiraan sisa jam, harga Bid/Ask, dan PnL saat ini"\n'
         "    }\n"
         "  ]\n"
         "}\n\n"
-        f"DATA KANDIDAT MATANG ({len(mature_candidates[:12])} kota):\n{json.dumps(compact_payload, ensure_ascii=False)}"
+        f"DATA LIVE ({len(mature_candidates[:25])} kota matang, {len(active_positions[:15])} posisi aktif):\n"
+        f"{json.dumps(compact_payload, ensure_ascii=False)}"
     )
 
     body = {
@@ -1666,8 +1897,11 @@ def call_gemini_analyzer(dataset: Dict[str, Any], model: str = "gemini-4-carbon"
             parsed = json.loads(text)
             parsed["model_used"] = m_name
             parsed["skipped_gemini"] = False
-            parsed["mature_audited_count"] = len(mature_candidates[:12])
-            return validate_and_filter_gemini_picks(parsed, dataset, min_win_prob_pct=98.5)
+            parsed["mature_audited_count"] = len(mature_candidates[:25])
+            parsed["positions_audited_count"] = len(active_positions[:15])
+            parsed = validate_and_filter_gemini_picks(parsed, dataset, min_win_prob_pct=98.5)
+            parsed = validate_position_actions(parsed, portfolio_context, dataset, min_win_prob_pct=98.5)
+            return parsed
         except urllib.error.HTTPError as exc:
             err_body = ""
             try:

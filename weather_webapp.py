@@ -251,8 +251,12 @@ def run_live_analysis(capital: float, max_events: int, model: str, force: bool =
 
         t0 = time.time()
         dataset = wb.collect_weather_intelligence(max_events=max_events, budget_usd=capital)
+        portfolio_ctx = TRADER.build_portfolio_context_for_gemini(dataset, force_audit=True)
         gemini_enabled = bool(os.environ.get("GEMINI_API_KEY", "").strip())
-        gemini_res = wb.call_gemini_analyzer(dataset, model=model) if gemini_enabled else None
+        gemini_res = (
+            wb.call_gemini_analyzer(dataset, model=model, portfolio_context=portfolio_ctx)
+            if gemini_enabled else None
+        )
 
         result = {
             **dataset,
@@ -557,6 +561,11 @@ class WeatherWebHandler(http.server.BaseHTTPRequestHandler):
                 if parsed.path == "/api/bot/manual-buy":
                     pick = body.get("pick") if isinstance(body.get("pick"), dict) else body
                     ok, msg, rec = TRADER.execute_pick(pick, source="manual")
+                    self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "order": rec, "status": TRADER.get_status()})
+                    return
+                if parsed.path == "/api/bot/execute-position-action":
+                    act_obj = body.get("action_obj") if isinstance(body.get("action_obj"), dict) else body
+                    ok, msg, rec = TRADER.execute_position_action(act_obj, source="manual")
                     self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "order": rec, "status": TRADER.get_status()})
                     return
                 if parsed.path == "/api/bot/cancel-order":
