@@ -1066,7 +1066,14 @@
       const box1 = document.getElementById("gemini-pos-actions");
       const box2 = document.getElementById("tab-pos-ai-box");
       if (!box1 || !box2) return;
-      const acts = (ga && Array.isArray(ga.position_actions)) ? ga.position_actions : [];
+      const rawActs = (ga && Array.isArray(ga.position_actions)) ? ga.position_actions : [];
+      const acts = window._portfolioLoaded
+        ? rawActs.filter((a) => {
+            const aid = String(a.asset_id || "");
+            const tk = `${String(a.title || "").trim().toLowerCase()}|${String(a.outcome || "").trim().toLowerCase()}`;
+            return (aid && window._activePosAssetIds.has(aid)) || window._activePosTitleKeys.has(tk);
+          })
+        : rawActs;
       const rejs = (ga && Array.isArray(ga.rejected_position_actions)) ? ga.rejected_position_actions : [];
       window._lastPosActions = acts;
 
@@ -1332,9 +1339,14 @@
       const openOrd = port.combined_open_orders || [];
       const acts = port.activities || [];
 
+      window._portfolioLoaded = true;
+      window._activePosAssetIds = new Set(active.map((p) => String(p.asset_id || "")).filter(Boolean));
+      window._activePosTitleKeys = new Set(active.map((p) => `${String(p.title || "").trim().toLowerCase()}|${String(p.outcome || "").trim().toLowerCase()}`));
+      if (window._lastGeminiAnalysis) renderPositionActions(window._lastGeminiAnalysis);
+
       document.getElementById("badge-pos").textContent = active.length;
       document.getElementById("badge-ord").textContent = openOrd.length;
-      document.getElementById("badge-hist").textContent = acts.length + closed.length;
+      document.getElementById("badge-hist").textContent = closed.length;
 
       // Summary Tab 2 (Posisi Aktif)
       document.getElementById("pos-sum-cost").textContent = `$${fmt(pnl.active_cost_usd, 2)}`;

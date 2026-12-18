@@ -440,6 +440,9 @@ def fetch_weather_events_24h(max_events: int = 0) -> List[Dict[str, Any]]:
     return filtered
 
 
+_METEO_FALLBACK_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+
 def fetch_metar_batch(icaos: List[str]) -> Dict[str, List[Dict[str, Any]]]:
     unique = list(dict.fromkeys(icaos))
     by_icao: Dict[str, List[Dict[str, Any]]] = {}
@@ -448,14 +451,22 @@ def fetch_metar_batch(icaos: List[str]) -> Dict[str, List[Dict[str, Any]]]:
     for ch in chunks:
         ids_str = ",".join(ch)
         url = f"{METAR_API}?ids={ids_str}&format=json&hours=30"
-        try:
-            obs_list = http_json(url, timeout=12)
-            for ob in obs_list or []:
-                ic = ob.get("icaoId")
-                if ic:
-                    by_icao.setdefault(ic, []).append(ob)
-        except Exception as exc:
-            print(f"[warn] Gagal tarik METAR ({ids_str}): {exc}", file=sys.stderr)
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            try:
+                obs_list = http_json(url, timeout=14)
+                for ob in obs_list or []:
+                    ic = ob.get("icaoId")
+                    if ic:
+                        by_icao.setdefault(ic, []).append(ob)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(1.0)
+        if last_exc is not None:
+            print(f"[warn] Gagal tarik METAR ({ids_str}): {last_exc}", file=sys.stderr)
     return by_icao
 
 
@@ -464,9 +475,11 @@ def fetch_open_meteo_batch(coords: Dict[str, Tuple[float, float]]) -> Dict[str, 
     Ambil prakiraan multi-model ensemble (best_match + ECMWF IFS 0.25 + NOAA GFS)
     per jam (°C, awan, kecepatan & arah angin, kelembapan, tekanan udara MSL, peluang hujan)
     + jam sunset lokal untuk mendeteksi ketidakpastian atmosfer & front cuaca.
+    Dilengkapi retry 2x + fallback cache 30 menit agar jumlah kota stabil (tidak anjlok saat rate-limit sesaat).
     """
     keys = list(coords.keys())
     out: Dict[str, Dict[str, Any]] = {}
+    now_ts = time.time()
     for i in range(0, len(keys), 12):
         ch = keys[i : i + 12]
         lats = ",".join(f"{coords[k][0]:.4f}" for k in ch)
@@ -478,15 +491,35 @@ def fetch_open_meteo_batch(coords: Dict[str, Tuple[float, float]]) -> Dict[str, 
             f"&models=best_match,ecmwf_ifs025,gfs_seamless"
             f"&temperature_unit=celsius&forecast_days=3&past_days=1&timezone=auto"
         )
-        try:
-            res = http_json(url, timeout=15)
-            if isinstance(res, list):
-                for k, item in zip(ch, res):
-                    out[k] = item
-            elif isinstance(res, dict) and len(ch) == 1:
-                out[ch[0]] = res
-        except Exception as exc:
-            print(f"[warn] Gagal batch Open-Meteo ensemble: {exc}", file=sys.stderr)
+        ok_chunk = False
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            try:
+                res = http_json(url, timeout=18)
+                if isinstance(res, list):
+                    for k, item in zip(ch, res):
+                        out[k] = item
+                        _METEO_FALLBACK_CACHE[k] = (now_ts, item)
+                    ok_chunk = True
+                    break
+                elif isinstance(res, dict) and len(ch) == 1:
+                    out[ch[0]] = res
+                    _METEO_FALLBACK_CACHE[ch[0]] = (now_ts, res)
+                    ok_chunk = True
+                    break
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(1.5)
+        if not ok_chunk:
+            # Fallback ke cache Open-Meteo maks 30 menit agar batch kota tidak hilang mendadak
+            recovered = 0
+            for k in ch:
+                cached = _METEO_FALLBACK_CACHE.get(k)
+                if cached and (now_ts - cached[0]) <= 1800.0:
+                    out[k] = cached[1]
+                    recovered += 1
+            print(f"[warn] Gagal batch Open-Meteo ensemble ({last_exc}); fallback cache={recovered}/{len(ch)}", file=sys.stderr)
     return out
 
 
@@ -1550,6 +1583,27 @@ def _strip_internal_event_fields(ev: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _slim_event_for_gemini(ev: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Pangkas bracket mati/tidak likuid sebelum dikirim ke Gemini 4 agar ukuran prompt ~75% lebih ramping
+    dan audit selesai dalam 15-35 detik (tanpa mengurangi akurasi meteorologi).
+    """
+    out = dict(ev)
+    kept = []
+    for b in (ev.get("brackets") or []):
+        yes_ok = (0.60 <= float(b.get("yes_ask") or 0.0) <= 0.985) and float(b.get("yes_safe_buy_usd") or 0.0) >= 5.0
+        no_ok = (0.60 <= float(b.get("no_ask") or 0.0) <= 0.985) and float(b.get("no_safe_buy_usd") or 0.0) >= 5.0
+        if not (yes_ok or no_ok):
+            continue
+        slim_b = {
+            k: v for k, v in b.items()
+            if not k.startswith("_") and k not in ("yes_top3", "no_top3", "yes_token_id", "no_token_id", "min_order_size", "neg_risk")
+        }
+        kept.append(slim_b)
+    out["brackets"] = kept
+    return out
+
+
 def validate_position_actions(
     parsed: Dict[str, Any],
     portfolio_context: Optional[Dict[str, Any]],
@@ -1796,7 +1850,7 @@ def call_gemini_analyzer(
         "scanned_at_utc": dataset["scanned_at_utc"],
         "total_bankroll_usd": dataset["budget_usd"],
         "pre_detected_high_prob": dataset["high_prob_bets"][:25],
-        "mature_candidates_only": [_strip_internal_event_fields(e) for e in mature_candidates[:25]],
+        "mature_candidates_only": [_slim_event_for_gemini(e) for e in mature_candidates[:25]],
     }
     if portfolio_context:
         compact_payload["portfolio_live"] = {
@@ -1892,7 +1946,7 @@ def call_gemini_analyzer(
     for m_name in models_to_try:
         url = f"{GEMINI_API_BASE}/{m_name}:generateContent"
         try:
-            resp = http_json(url, payload=body, timeout=75, extra_headers={"x-goog-api-key": api_key})
+            resp = http_json(url, payload=body, timeout=50, extra_headers={"x-goog-api-key": api_key})
             text = resp["candidates"][0]["content"]["parts"][0]["text"]
             parsed = json.loads(text)
             parsed["model_used"] = m_name

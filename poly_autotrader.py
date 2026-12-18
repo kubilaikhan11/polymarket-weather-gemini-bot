@@ -1185,29 +1185,75 @@ class WeatherAutoTrader:
 
     def _backfill_live_trade_history(self) -> int:
         """
-        Sinkronisasi otomatis transaksi LIVE dari Polymarket Data API v2 ke `trade_history` lokal
-        agar transaksi yang sudah tereksekusi tetap terlihat di dashboard & tersimpan di GCS.
+        Sinkronisasi & rekonsiliasi transaksi LIVE dari Polymarket Data API v2 ke `trade_history` lokal:
+        - Jika sudah ada catatan bot lokal pada hari & sisi (BUY/SELL) yang sama dalam selisih <= 120 detik
+          untuk kota/market yang sama, GABUNGKAN (update dengan harga/nominal fill aktual & tx_hash) tanpa duplikat!
+        - Juga membersihkan duplikat lama antara `polymarket_sync` dan catatan bot lokal.
         """
         port = getattr(self, "_portfolio_cache", None) or {}
         acts = port.get("activities") or []
+
+        def _parse_wib_epoch(s: str) -> float:
+            try:
+                clean = str(s or "").replace(" WIB", "").strip()
+                fmt = "%Y-%m-%d %H:%M:%S" if len(clean) >= 19 else "%Y-%m-%d %H:%M"
+                return dt.datetime.strptime(clean[:19], fmt).timestamp()
+            except Exception:
+                return 0.0
+
+        def _is_sell_act(act_str: str) -> bool:
+            return str(act_str or "").upper().startswith("SELL")
+
+        def _same_market_words(t1: str, t2: str) -> bool:
+            w1 = {w for w in str(t1 or "").lower().replace("?", "").split() if len(w) >= 4}
+            w2 = {w for w in str(t2 or "").lower().replace("?", "").split() if len(w) >= 4}
+            stop = {"will", "highest", "lowest", "temperature", "between", "december", "january", "february", "march", "april", "june", "july", "august", "september", "october", "november"}
+            c1 = w1 - stop
+            c2 = w2 - stop
+            return bool(c1 and c2 and (c1 & c2))
+
         added = 0
+        merged = 0
         with self._lock:
+            # 1. Bersihkan duplikat lama antara baris bot lokal & polymarket_sync (selisih <= 120d, kota & sisi sama)
+            bot_live = [t for t in self.trade_history if t.get("mode") == "live" and t.get("source") != "polymarket_sync"]
+            cleaned_hist: List[Dict[str, Any]] = []
+            for t in self.trade_history:
+                if t.get("mode") == "live" and t.get("source") == "polymarket_sync":
+                    t_ep = _parse_wib_epoch(t.get("filled_at_wib") or t.get("created_at_wib") or "")
+                    t_sell = _is_sell_act(t.get("action") or "")
+                    dup_bot = None
+                    for b in bot_live:
+                        b_ep = _parse_wib_epoch(b.get("filled_at_wib") or b.get("created_at_wib") or "")
+                        if (
+                            b.get("day_utc") == t.get("day_utc")
+                            and _is_sell_act(b.get("action") or "") == t_sell
+                            and _same_market_words(b.get("event_title") or "", t.get("event_title") or "")
+                            and t_ep > 0 and b_ep > 0 and abs(t_ep - b_ep) <= 120.0
+                        ):
+                            dup_bot = b
+                            break
+                    if dup_bot is not None:
+                        # Perbarui catatan bot dengan angka fill on-chain aktual lalu buang duplikat sync
+                        if t.get("tx_hash"):
+                            dup_bot["tx_hash"] = t["tx_hash"]
+                        dup_bot["event_title"] = t.get("event_title") or dup_bot.get("event_title")
+                        dup_bot["price"] = t.get("price") or dup_bot.get("price")
+                        dup_bot["shares"] = t.get("shares") or dup_bot.get("shares")
+                        dup_bot["cost_usd"] = t.get("cost_usd") or dup_bot.get("cost_usd")
+                        merged += 1
+                        continue
+                cleaned_hist.append(t)
+            self.trade_history = cleaned_hist
+
             existing_txs = {str(t.get("tx_hash") or "") for t in self.trade_history if t.get("tx_hash")}
-            existing_sigs = {
-                (
-                    str(t.get("day_utc") or ""),
-                    str(t.get("event_title") or "").strip().lower(),
-                    str(t.get("bracket") or "").strip().lower(),
-                    round(float(t.get("cost_usd") or 0.0), 1),
-                )
-                for t in self.trade_history
-                if t.get("mode") == "live"
-            }
             new_rows: List[Dict[str, Any]] = []
             for a in acts:
                 if str(a.get("type") or "").upper() != "TRADE":
                     continue
                 txh = str(a.get("tx_hash") or "")
+                if txh and txh in existing_txs:
+                    continue
                 ts_utc = str(a.get("ts_utc") or "")
                 day_utc = ts_utc[:10] if len(ts_utc) >= 10 else _today_utc()
                 title = str(a.get("title") or "Polymarket Trade")
@@ -1216,12 +1262,37 @@ class WeatherAutoTrader:
                 amt = round(float(a.get("amount_usd") or 0.0), 2)
                 sh = round(float(a.get("shares") or 0.0), 2)
                 px = round(float(a.get("price") or 0.0), 4)
-                sig = (day_utc, title.strip().lower(), outcome.strip().lower(), round(amt, 1))
-                if (txh and txh in existing_txs) or sig in existing_sigs:
+                a_ep = _parse_wib_epoch(a.get("ts_wib") or "")
+                a_sell = (side == "SELL")
+
+                # Cek apakah cocok dengan order bot lokal yang baru tereksekusi (selisih <= 120 detik)
+                matched_local = None
+                for t in self.trade_history:
+                    if t.get("mode") != "live":
+                        continue
+                    t_ep = _parse_wib_epoch(t.get("filled_at_wib") or t.get("created_at_wib") or "")
+                    if (
+                        t.get("day_utc") == day_utc
+                        and _is_sell_act(t.get("action") or "") == a_sell
+                        and _same_market_words(t.get("event_title") or "", title)
+                        and a_ep > 0 and t_ep > 0 and abs(a_ep - t_ep) <= 120.0
+                    ):
+                        matched_local = t
+                        break
+
+                if matched_local is not None:
+                    if txh:
+                        matched_local["tx_hash"] = txh
+                        existing_txs.add(txh)
+                    matched_local["event_title"] = title
+                    matched_local["price"] = px
+                    matched_local["shares"] = sh
+                    matched_local["cost_usd"] = amt
+                    merged += 1
                     continue
+
                 if txh:
                     existing_txs.add(txh)
-                existing_sigs.add(sig)
                 action_lbl = f"BUY {outcome.upper()}" if side == "BUY" else f"SELL ({outcome.upper()})"
                 est_prof = round(sh * (1.0 - px), 2) if (side == "BUY" and 0.0 < px < 1.0) else 0.0
                 new_rows.append({
@@ -1232,7 +1303,7 @@ class WeatherAutoTrader:
                     "order_style": "limit_instant",
                     "post_only": False,
                     "day_utc": day_utc,
-                    "created_ts": time.time(),
+                    "created_ts": a_ep or time.time(),
                     "created_at_wib": a.get("ts_wib") or _wib_now_str(),
                     "filled_at_wib": a.get("ts_wib") or _wib_now_str(),
                     "event_title": title,
@@ -1249,12 +1320,13 @@ class WeatherAutoTrader:
                 added += 1
             if new_rows:
                 self.trade_history = (new_rows + self.trade_history)[:300]
-        if added > 0:
-            self._log(
-                "INFO",
-                f"Backfill otomatis {added} transaksi LIVE dari Polymarket Data API v2 ke riwayat permanen bot.",
-                category="WALLET",
-            )
+        if added > 0 or merged > 0:
+            if added > 0:
+                self._log(
+                    "INFO",
+                    f"Backfill otomatis {added} transaksi LIVE dari Polymarket Data API v2 ke riwayat permanen bot.",
+                    category="WALLET",
+                )
             self._save_state()
         return added
 
@@ -1429,24 +1501,23 @@ class WeatherAutoTrader:
     def _today_trade_count(self) -> int:
         mode = self.config.get("mode", "paper")
         today = _today_utc()
+        if mode == "live":
+            port = getattr(self, "_portfolio_cache", None)
+            if isinstance(port, dict) and port.get("connected"):
+                return sum(
+                    1 for a in (port.get("activities") or [])
+                    if str(a.get("type") or "").upper() == "TRADE"
+                    and str(a.get("side") or "").upper() == "BUY"
+                    and str(a.get("ts_utc") or "").startswith(today)
+                )
         with self._lock:
-            local_cnt = sum(
+            return sum(
                 1 for t in self.trade_history
                 if t.get("mode") == mode
                 and t.get("day_utc") == today
                 and t.get("status") in ("FILLED", "OPEN")
                 and not str(t.get("action") or "").upper().startswith("SELL")
             )
-        if mode == "live":
-            port = getattr(self, "_portfolio_cache", None) or {}
-            live_cnt = sum(
-                1 for a in (port.get("activities") or [])
-                if str(a.get("type") or "").upper() == "TRADE"
-                and str(a.get("side") or "").upper() == "BUY"
-                and str(a.get("ts_utc") or "").startswith(today)
-            )
-            return max(local_cnt, live_cnt)
-        return local_cnt
 
     def _is_already_bought(self, order_key: str, token_id: str) -> bool:
         today = _today_utc()
@@ -2643,8 +2714,28 @@ class WeatherAutoTrader:
             "redeemable_count": 0,
         }
         with self._lock:
+            cur_mode = self.config.get("mode", "paper")
             next_in = max(0, int(round(self.next_tick_epoch - time.time()))) if self.next_tick_epoch > 0 else 0
             creds = load_wallet_credentials()
+            mode_open = [dict(o) for o in self.open_orders if o.get("mode", "paper") == cur_mode]
+            if cur_mode == "live" and isinstance(port, dict):
+                seen_oids = {str(o.get("order_id") or o.get("id") or "") for o in mode_open}
+                for co in (port.get("clob_open_orders") or []):
+                    coid = str(co.get("order_id") or co.get("id") or "")
+                    if coid and coid not in seen_oids:
+                        seen_oids.add(coid)
+                        mode_open.append({
+                            "order_id": coid,
+                            "mode": "live",
+                            "action": f"{co.get('side', 'BUY')} {co.get('outcome', '')}".strip(),
+                            "bracket": co.get("outcome") or "-",
+                            "icao": "CLOB",
+                            "price": co.get("price", 0.0),
+                            "cost_usd": co.get("remaining_usd", 0.0),
+                            "created_at_wib": co.get("created_at_wib") or "-",
+                            "order_style": co.get("order_type") or "GTC",
+                            "status": "OPEN",
+                        })
             return {
                 "daemon_alive": bool(self._thread and self._thread.is_alive()),
                 "is_ticking": self.is_ticking,
@@ -2674,8 +2765,8 @@ class WeatherAutoTrader:
                 "effective_bankroll_usd": round(self._effective_bankroll(refresh_live=False), 2),
                 "current_exposure_usd": self._current_open_exposure_usd(),
                 "today_trades_count": self._today_trade_count(),
-                "open_orders": [o for o in self.open_orders if o.get("mode", "paper") == self.config.get("mode", "paper")],
-                "trade_history": [t for t in self.trade_history if t.get("mode", "paper") == self.config.get("mode", "paper")][:40],
+                "open_orders": mode_open,
+                "trade_history": [t for t in self.trade_history if t.get("mode", "paper") == cur_mode][:40],
                 "logs": list(self.logs[:40]),
                 "last_scan_summary": dict(self.last_scan_summary),
             }
