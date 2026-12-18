@@ -2,7 +2,7 @@
 .gitignore
 .env
 .env.*
-*.json
+/*.json
 __pycache__/
 *.pyc
 .venv/
