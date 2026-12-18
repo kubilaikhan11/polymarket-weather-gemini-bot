@@ -290,6 +290,7 @@ class LivePolymarketClient:
                             "original_size": round(orig_sz, 4),
                             "size_matched": round(matched_sz, 4),
                             "remaining_usd": round(max(0.0, orig_sz - matched_sz) * px, 2),
+                            "created_ts": ct.timestamp() if hasattr(ct, "timestamp") else 0.0,
                             "created_at_wib": ct_wib,
                             "source": "CLOB_LIVE",
                         })
@@ -820,7 +821,7 @@ class WeatherAutoTrader:
             "model": os.environ.get("GEMINI_MODEL", "gemini-4-carbon"),
             "scan_interval_sec": int(os.environ.get("BOT_SCAN_INTERVAL_SEC", "300")),
             "max_exposure_pct": 80.0,
-            "max_daily_trades": 6,
+            "max_daily_trades": int(os.environ.get("BOT_MAX_DAILY_TRADES", "0")),  # 0 = Tanpa Batas (Unlimited)
             "order_ttl_sec": 900,  # 15 menit auto-cancel order menggantung
             "position_cooldown_sec": 900,  # 15 menit anti-churning untuk TP/ADD (SL darurat melewati cooldown)
             "kill_switch": False,
@@ -927,6 +928,7 @@ class WeatherAutoTrader:
     def _save_state(self) -> None:
         with self._lock:
             payload = {
+                "state_version": 2,
                 "saved_at_utc": _utc_now_iso(),
                 "config": dict(self.config),
                 "paper_balance_usd": round(self.paper_balance_usd, 4),
@@ -982,6 +984,9 @@ class WeatherAutoTrader:
                 for k in self.config:
                     if k in data["config"]:
                         self.config[k] = data["config"][k]
+                # Migrasi 1x dari default lama (6 tx/hari) ke default baru (0 = Tanpa Batas)
+                if int(data.get("state_version") or 1) < 2 and int(self.config.get("max_daily_trades") or 0) == 6:
+                    self.config["max_daily_trades"] = 0
             if data.get("paper_balance_usd") is not None:
                 self.paper_balance_usd = float(data["paper_balance_usd"])
             if data.get("tick_count") is not None:
@@ -1314,12 +1319,16 @@ class WeatherAutoTrader:
     def _reconcile_open_orders(self, live_books_by_token: Dict[str, float]) -> None:
         """
         Cek status open orders (fill / TTL expired -> auto-cancel 15 menit).
+        Di mode LIVE, turut mendeteksi & membatalkan otomatis order BUY menggantung langsung
+        dari Polymarket CLOB bila usianya sudah >= 15 menit agar dana tertahan segera bebas!
         """
         now = time.time()
         ttl = max(120, int(self.config.get("order_ttl_sec") or 900))
         mode = self.config.get("mode", "paper")
 
         live_open_ids: Optional[Set[str]] = None
+        clob_open: List[Dict[str, Any]] = []
+        canceled_clob_any = False
         if mode == "live" and self.live_client.connected:
             try:
                 clob_open = self.live_client.get_open_orders()
@@ -1332,6 +1341,7 @@ class WeatherAutoTrader:
                 live_open_ids = None
 
         changed = False
+        handled_live_ids: Set[str] = set()
         with self._lock:
             still_open: List[Dict[str, Any]] = []
             for o in self.open_orders:
@@ -1342,19 +1352,22 @@ class WeatherAutoTrader:
                 age = now - float(o.get("created_ts") or now)
 
                 if omode == "live":
+                    handled_live_ids.add(oid)
                     if live_open_ids is not None and oid and oid not in live_open_ids:
                         o["status"] = "FILLED"
                         o["filled_at_wib"] = _wib_now_str()
                         self.trade_history.insert(0, dict(o))
-                        self._log("INFO", f"[LIVE TERISI] {o['event_title']} | {o['bracket']} {o['action']} @ ${o['price']:.3f} (${o['cost_usd']:.2f})")
+                        self._log("INFO", f"[LIVE TERISI] {o['event_title']} | {o['bracket']} {o['action']} @ ${o['price']:.3f} (${o['cost_usd']:.2f})", category="ORDER")
                         changed = True
                         continue
                     if age >= ttl:
                         ok, msg = self.live_client.cancel_order(oid)
+                        if ok:
+                            canceled_clob_any = True
                         o["status"] = "CANCELED_TTL"
                         o["canceled_at_wib"] = _wib_now_str()
                         self.trade_history.insert(0, dict(o))
-                        self._log("WARN", f"[LIVE AUTO-CANCEL {int(ttl/60)}m] {o['event_title']} ({o['bracket']}): {msg}")
+                        self._log("WARN", f"[LIVE AUTO-CANCEL {int(ttl/60)}m] {o['event_title']} ({o['bracket']}): {msg}", category="ORDER")
                         changed = True
                         continue
                     still_open.append(o)
@@ -1366,7 +1379,7 @@ class WeatherAutoTrader:
                         o["status"] = "FILLED"
                         o["filled_at_wib"] = _wib_now_str()
                         self.trade_history.insert(0, dict(o))
-                        self._log("INFO", f"[PAPER MAKER TERISI] {o['event_title']} | {o['bracket']} {o['action']} @ ${o['price']:.3f} (${o['cost_usd']:.2f})")
+                        self._log("INFO", f"[PAPER MAKER TERISI] {o['event_title']} | {o['bracket']} {o['action']} @ ${o['price']:.3f} (${o['cost_usd']:.2f})", category="ORDER")
                         changed = True
                         continue
                     if age >= ttl:
@@ -1375,13 +1388,39 @@ class WeatherAutoTrader:
                         o["status"] = "CANCELED_TTL"
                         o["canceled_at_wib"] = _wib_now_str()
                         self.trade_history.insert(0, dict(o))
-                        self._log("WARN", f"[PAPER AUTO-CANCEL {int(ttl/60)}m] {o['event_title']} ({o['bracket']}) tidak terisi — dana ${o['cost_usd']:.2f} dikembalikan.")
+                        self._log("WARN", f"[PAPER AUTO-CANCEL {int(ttl/60)}m] {o['event_title']} ({o['bracket']}) tidak terisi — dana ${o['cost_usd']:.2f} dikembalikan.", category="ORDER")
                         changed = True
                         continue
                     still_open.append(o)
 
             self.open_orders = still_open
-            self.trade_history = self.trade_history[:100]
+            self.trade_history = self.trade_history[:300]
+
+        # Sapu bersih order BUY menggantung langsung di Polymarket CLOB (>= 15 menit) yang belum tercatat lokal
+        if mode == "live" and self.live_client.connected and clob_open:
+            for co in clob_open:
+                coid = str(co.get("order_id") or co.get("id") or "")
+                if not coid or coid in handled_live_ids:
+                    continue
+                if str(co.get("side") or "").upper() != "BUY":
+                    continue
+                c_ts = float(co.get("created_ts") or 0.0)
+                if c_ts > 0 and (now - c_ts) >= ttl:
+                    age_min = int((now - c_ts) / 60.0)
+                    ok_c, msg_c = self.live_client.cancel_order(coid)
+                    if ok_c:
+                        canceled_clob_any = True
+                        changed = True
+                    self._log(
+                        "WARN" if ok_c else "ERROR",
+                        f"[LIVE CLOB AUTO-CANCEL {age_min}m] Order BUY menggantung (${co.get('remaining_usd', 0):.2f} @ ${co.get('price', 0):.3f}, {co.get('outcome', '-')}) dibatalkan agar dana bebas: {msg_c}",
+                        category="ORDER",
+                        detail={"order_id": coid, "remaining_usd": co.get("remaining_usd"), "price": co.get("price"), "age_min": age_min},
+                    )
+
+        if canceled_clob_any and self.live_client.connected:
+            self.live_client.refresh_balance()
+            self.get_portfolio(force=True)
 
         if changed:
             self._save_state()
@@ -1397,7 +1436,7 @@ class WeatherAutoTrader:
             mode = self.config.get("mode", "paper")
             order_style = self.config.get("order_style", "limit_instant")
             max_exp_pct = float(self.config.get("max_exposure_pct") or 80.0)
-            max_daily = int(self.config.get("max_daily_trades") or 6)
+            max_daily = int(self.config.get("max_daily_trades") or 0)
 
             token_id = str(pick.get("token_id") or "").strip()
             order_key = str(pick.get("order_key") or f"{pick.get('slug')}|{pick.get('target_date')}|{pick.get('bracket')}|{pick.get('action')}")
@@ -1424,8 +1463,8 @@ class WeatherAutoTrader:
             if self._is_already_bought(order_key, token_id):
                 return False, f"Anti-Double-Buy: '{bracket}' di event ini sudah dibeli/open hari ini.", None
 
-            # Cek Max Daily Trades
-            if self._today_trade_count() >= max_daily:
+            # Cek Max Daily Trades (0 = Tanpa Batas / Unlimited)
+            if max_daily > 0 and self._today_trade_count() >= max_daily:
                 return False, f"Batas maksimum transaksi harian tercapai ({max_daily} transaksi/hari).", None
 
             # Cek Saldo & Global Exposure Cap (mengikuti Auto-Compounding Ekuitas)
@@ -1788,7 +1827,8 @@ class WeatherAutoTrader:
                 if sell_shares < 1.0:
                     return False, f"Jumlah shares jual terlalu kecil ({sell_shares}).", None
                 raw_px = float(act_obj.get("target_price") or act_obj.get("best_bid") or 0.0)
-                sell_px = round_to_tick(max(0.02, min(0.99, raw_px)), tick_sz)
+                px_ceil = 0.999 if tick_sz <= 0.0015 else 0.99
+                sell_px = round_to_tick(max(0.02, min(px_ceil, raw_px)), tick_sz)
                 post_only = bool(act_obj.get("post_only", False)) if act == "TAKE_PROFIT" else False
                 proceeds = round(sell_shares * sell_px, 2)
                 est_pnl = round((sell_px - float(act_obj.get("avg_price") or 0.0)) * sell_shares, 2)
@@ -1800,6 +1840,20 @@ class WeatherAutoTrader:
                             return False, f"Wallet LIVE belum terhubung: {msg_c}", None
                     if self.geoblock.get("blocked"):
                         return False, f"Geo-blocked oleh Polymarket ({self.geoblock.get('country')}).", None
+                    # Bebaskan saldo tertahan: batalkan dulu semua open BUY order di token yang sama sebelum TP/SL!
+                    try:
+                        for co in self.live_client.get_open_orders():
+                            if str(co.get("asset_id") or "") == aid and str(co.get("side") or "").upper() == "BUY":
+                                co_id = str(co.get("order_id") or co.get("id") or "")
+                                if co_id:
+                                    ok_x, msg_x = self.live_client.cancel_order(co_id)
+                                    self._log(
+                                        "INFO" if ok_x else "WARN",
+                                        f"[PRE-{act} AUTO-CANCEL BUY] Batalkan open BUY tersisa (${co.get('remaining_usd', 0):.2f} @ ${co.get('price', 0):.3f}): {msg_x}",
+                                        category="ORDER",
+                                    )
+                    except Exception:
+                        pass
                     try:
                         resp = self.live_client.place_sell_order(
                             token_id=aid,
@@ -2058,6 +2112,8 @@ class WeatherAutoTrader:
             executed: List[Dict[str, Any]] = []
             skipped_reasons: List[str] = []
 
+            # Baca ulang mode TERBARU tepat sebelum eksekusi (agar perpindahan PAPER -> LIVE di tengah scan langsung berlaku!)
+            mode = self.config.get("mode", "paper")
             if self.config.get("auto_enabled") and not self.config.get("kill_switch"):
                 # Prioritas 1: Eksekusi Manajemen Posisi Aktif (STOP_LOSS -> TAKE_PROFIT -> ADD_POSITION)
                 # PENTING: Posisi aktif berasal dari wallet LIVE Polymarket — JANGAN eksekusi simulasi PAPER
@@ -2225,7 +2281,8 @@ class WeatherAutoTrader:
             if "max_exposure_pct" in patch:
                 self.config["max_exposure_pct"] = max(10.0, min(95.0, float(patch["max_exposure_pct"])))
             if "max_daily_trades" in patch:
-                self.config["max_daily_trades"] = max(1, min(20, int(patch["max_daily_trades"])))
+                md = int(patch["max_daily_trades"])
+                self.config["max_daily_trades"] = 0 if md <= 0 else max(1, min(100, md))
             if "scan_interval_sec" in patch:
                 self.config["scan_interval_sec"] = max(120, min(1800, int(patch["scan_interval_sec"])))
             if "max_events" in patch:
@@ -2236,12 +2293,13 @@ class WeatherAutoTrader:
 
             self._save_state()
             ev_lbl = "SEMUA" if self.config["max_events"] == 0 else str(self.config["max_events"])
+            tx_lbl = "∞" if int(self.config.get("max_daily_trades") or 0) <= 0 else str(self.config["max_daily_trades"])
             eff_b = self._effective_bankroll(refresh_live=False)
             self._log(
                 "INFO",
                 f"Konfigurasi diperbarui: mode={self.config['mode'].upper()}, auto={self.config['auto_enabled']}, "
                 f"manage_pos={self.config['auto_manage_positions']}, compounding={self.config.get('auto_compounding', True)} "
-                f"(basis ${eff_b:.2f}), order={self.config['order_style']}, kota={ev_lbl}, "
+                f"(basis ${eff_b:.2f}), order={self.config['order_style']}, kota={ev_lbl}, max_tx={tx_lbl}, "
                 f"plafon=${self.config['capital_usd']:.0f}, max_exp={self.config['max_exposure_pct']:.0f}%.",
                 category="CONFIG",
                 detail=dict(self.config),

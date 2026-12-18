@@ -299,6 +299,9 @@
           <label class="muted">Maks Eksposur (%):
             <input id="inp-max-exp" type="number" min="10" max="95" step="5" value="80" style="width:64px" />
           </label>
+          <label class="muted">Maks Tx/Hari (0=&infin;):
+            <input id="inp-max-daily" type="number" min="0" max="100" step="1" value="0" style="width:58px" title="0 = Tanpa Batas (Unlimited)" />
+          </label>
           <label class="muted">Interval (mnt):
             <input id="inp-interval-min" type="number" min="2" max="30" step="1" value="5" style="width:58px" />
           </label>
@@ -949,7 +952,9 @@
           : `Paper · ${compTag}`;
       }
 
-      document.getElementById("bot-exp").textContent = `$${fmt(st.current_exposure_usd, 2)} · ${st.today_trades_count}/${cfg.max_daily_trades} tx`;
+      const maxTxLim = Number(cfg.max_daily_trades || 0);
+      const txCapTxt = maxTxLim <= 0 ? `${st.today_trades_count} tx (∞)` : `${st.today_trades_count}/${maxTxLim} tx`;
+      document.getElementById("bot-exp").textContent = `$${fmt(st.current_exposure_usd, 2)} · ${txCapTxt}`;
       const autoMgrTxt = cfg.auto_manage_positions !== false ? "Auto TP/SL/Add ON" : "TP/SL/Add Saran";
       document.getElementById("bot-exp-sub").textContent = `Batas Eksposur ${fmt(cfg.max_exposure_pct, 0)}% · Cap Kota 50% · ${autoMgrTxt}`;
 
@@ -977,6 +982,7 @@
         document.getElementById("sel-auto-manage").value = cfg.auto_manage_positions !== false ? "1" : "0";
         document.getElementById("sel-auto-compound").value = isComp ? "1" : "0";
         document.getElementById("inp-max-exp").value = cfg.max_exposure_pct || 80;
+        document.getElementById("inp-max-daily").value = maxTxLim;
         document.getElementById("inp-interval-min").value = Math.round((cfg.scan_interval_sec || 300) / 60);
         if (cfg.capital_usd) document.getElementById("inp-cap").value = cfg.capital_usd;
         botCfgHydrated = true;
@@ -1174,6 +1180,8 @@
       const autoManage = document.getElementById("sel-auto-manage").value === "1";
       const autoComp = document.getElementById("sel-auto-compound").value === "1";
       const maxExp = Number(document.getElementById("inp-max-exp").value || 80);
+      const rawMaxTx = parseInt(document.getElementById("inp-max-daily").value, 10);
+      const maxTx = isNaN(rawMaxTx) ? 0 : Math.max(0, rawMaxTx);
       const intMin = Number(document.getElementById("inp-interval-min").value || 5);
       const cap = Number(document.getElementById("inp-cap").value || 100);
       const rawEvs = parseInt(document.getElementById("inp-events").value, 10);
@@ -1184,6 +1192,7 @@
         auto_manage_positions: autoManage,
         auto_compounding: autoComp,
         max_exposure_pct: maxExp,
+        max_daily_trades: maxTx,
         scan_interval_sec: Math.max(120, Math.round(intMin * 60)),
         capital_usd: cap,
         max_events: evs,
