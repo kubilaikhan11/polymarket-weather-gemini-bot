@@ -2096,7 +2096,7 @@ def validate_and_filter_gemini_picks(
         ev_target_date = str(ev.get("target_date") or "")
 
         caution_default = (
-            f"MAKER SNIPER 0% FEE: Antre pasif Post-Only @ ${safe_limit:.3f} (vs Ask ${best_ask:.3f}, TTL auto-cancel 15m). "
+            f"MAKER SNIPER 0% FEE: Antre pasif Post-Only @ ${safe_limit:.3f} (vs Ask ${best_ask:.3f}, TTL 45m + Auto Re-Quote). "
             f"Alokasi {actual_alloc_pct:.1f}% modal (kota terpakai ${used_city_usd[ev_slug]:.2f}/${city_cap_usd:.0f})."
             if post_only_forced
             else (

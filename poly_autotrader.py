@@ -337,6 +337,7 @@ class LivePolymarketClient:
                         out.append({
                             "id": str(getattr(t, "id", "")),
                             "asset_id": str(getattr(t, "asset_id", "")),
+                            "side": str(getattr(t, "side", "")).upper(),
                             "timestamp": ts_val,
                             "price": float(getattr(t, "price", 0)),
                             "size": float(getattr(t, "size", 0)),
@@ -1008,7 +1009,8 @@ class WeatherAutoTrader:
             "scan_interval_sec": int(os.environ.get("BOT_SCAN_INTERVAL_SEC", "300")),
             "max_exposure_pct": 80.0,
             "max_daily_trades": int(os.environ.get("BOT_MAX_DAILY_TRADES", "0")),  # 0 = Tanpa Batas (Unlimited)
-            "order_ttl_sec": 900,  # 15 menit auto-cancel order menggantung
+            "order_ttl_sec": 900,  # 15 menit auto-cancel order Limit Instant menggantung
+            "maker_sniper_ttl_sec": 2700,  # 45 menit auto-cancel khusus antrian pasif Maker Sniper 0% Fee
             "position_cooldown_sec": 900,  # 15 menit anti-churning untuk TP/ADD (SL darurat melewati cooldown)
             "watchdog_enabled": True,  # Fast Position Watchdog 30 detik (Instant TP >= $0.988 & Emergency SL drop >= 6¢)
             "watchdog_interval_sec": max(15, min(120, int(os.environ.get("BOT_WATCHDOG_INTERVAL_SEC", "30")))),
@@ -1443,42 +1445,62 @@ class WeatherAutoTrader:
 
     def _sync_clob_anti_double_buy(self) -> None:
         """
-        Tarik open orders & trades hari ini dari Polymarket CLOB agar state
-        anti-double-buy tetap akurat meskipun container Cloud Run baru restart.
+        Tarik HANYA transaksi BUY yang benar-benar TERISI (FILLED) hari ini dari Polymarket CLOB
+        agar anti-double-buy akurat tanpa pernah memblokir permanen order Maker Sniper yang batal TTL!
         """
         if not self.live_client.connected:
             return
         today = _today_utc()
-        toks: Set[str] = set(self.purchased_tokens_by_day.get(today, []))
-
-        live_open = self.live_client.get_open_orders()
-        for o in live_open:
-            aid = str(o.get("asset_id") or o.get("token_id") or "")
-            if aid:
-                toks.add(aid)
+        toks: Set[str] = set()
 
         recent_trades = self.live_client.get_recent_trades()
         now_ts = time.time()
         for t in recent_trades:
             aid = str(t.get("asset_id") or t.get("token_id") or "")
+            side_u = str(t.get("side") or "").upper()
+            if side_u == "SELL":
+                continue
             ts_raw = t.get("match_time") or t.get("timestamp") or t.get("created_at")
-            is_recent = True
+            is_today = False
             if ts_raw is not None:
                 try:
                     tval = float(ts_raw)
                     if tval > 1e12:
                         tval /= 1000.0
-                    is_recent = (now_ts - tval) <= 86400
+                    t_day = dt.datetime.fromtimestamp(tval, tz=dt.timezone.utc).strftime("%Y-%m-%d")
+                    is_today = (t_day == today) or ((now_ts - tval) <= 72000 and t_day == today)
                 except (ValueError, TypeError):
-                    is_recent = today in str(ts_raw)
-            if aid and is_recent:
+                    is_today = today in str(ts_raw)
+            if aid and is_today:
                 toks.add(aid)
 
         with self._lock:
+            # Sertakan juga transaksi LIVE FILLED hari ini dari trade_history lokal (bukan CANCELED_TTL/OPEN!)
+            for h in self.trade_history:
+                if (
+                    h.get("mode") == "live"
+                    and h.get("day_utc") == today
+                    and h.get("status") == "FILLED"
+                    and not str(h.get("action") or "").upper().startswith("SELL")
+                ):
+                    tid = str(h.get("token_id") or "")
+                    if tid:
+                        toks.add(tid)
+
+            prev_toks = set(self.purchased_tokens_by_day.get(today, []))
+            purged = len(prev_toks - toks)
             self.purchased_tokens_by_day[today] = sorted(toks)
             # Bersihkan key hari-hari lama (> 3 hari)
             cutoff_days = sorted(self.purchased_tokens_by_day.keys())[-3:]
             self.purchased_tokens_by_day = {d: self.purchased_tokens_by_day[d] for d in cutoff_days}
+            if purged > 0:
+                self._log(
+                    "INFO",
+                    f"Sinkronisasi Anti-Double-Buy: {purged} token dari order batal/belum terisi dibersihkan otomatis ({len(toks)} token terisi hari ini tetap terlindungi).",
+                    category="SYSTEM",
+                )
+        if purged > 0:
+            self._save_state()
 
     def start_daemon(self) -> None:
         self._stop_event.clear()
@@ -2048,6 +2070,7 @@ class WeatherAutoTrader:
 
     def _is_already_bought(self, order_key: str, token_id: str) -> bool:
         today = _today_utc()
+        mode = self.config.get("mode", "paper")
         with self._lock:
             if order_key and order_key in self.purchased_keys_by_day.get(today, []):
                 return True
@@ -2059,6 +2082,15 @@ class WeatherAutoTrader:
                     or (token_id and o.get("token_id") == token_id)
                 ):
                     return True
+            if mode == "live" and token_id:
+                port = getattr(self, "_portfolio_cache", None) or {}
+                for co in (port.get("clob_open_orders") or []):
+                    if (
+                        str(co.get("side") or "").upper() == "BUY"
+                        and str(co.get("status") or "LIVE").upper() in ("LIVE", "OPEN", "ACTIVE", "")
+                        and str(co.get("asset_id") or co.get("token_id") or "") == token_id
+                    ):
+                        return True
         return False
 
     def _mark_bought(self, order_key: str, token_id: str) -> None:
@@ -2074,15 +2106,23 @@ class WeatherAutoTrader:
                 toks.add(token_id)
             self.purchased_tokens_by_day[today] = sorted(toks)
 
-    def _reconcile_open_orders(self, live_books_by_token: Dict[str, float]) -> None:
+    def _reconcile_open_orders(
+        self,
+        live_books_by_token: Dict[str, float],
+        live_bids_by_token: Optional[Dict[str, float]] = None,
+    ) -> None:
         """
-        Cek status open orders (fill / TTL expired -> auto-cancel 15 menit).
-        Di mode LIVE, turut mendeteksi & membatalkan otomatis order BUY menggantung langsung
-        dari Polymarket CLOB bila usianya sudah >= 15 menit agar dana tertahan segera bebas!
+        Cek status open orders:
+        - Order terisi (FILLED) -> catat di trade_history & tandai purchased.
+        - Khusus Maker Sniper 0% Fee: TTL 45 menit (2700s) + AUTO RE-QUOTE jika bid kita tersalip bid lebih tinggi
+          (selama harga baru masih <= $0.965, < best_ask, dan edge >= +1.5%) agar siklus yang sama langsung antre ulang!
+        - Order Limit Instant menggantung -> auto-cancel 15 menit (900s).
         """
         now = time.time()
         ttl = max(120, int(self.config.get("order_ttl_sec") or 900))
+        sniper_ttl = max(ttl, int(self.config.get("maker_sniper_ttl_sec") or 2700))
         mode = self.config.get("mode", "paper")
+        bids_map = live_bids_by_token or {}
 
         live_open_ids: Optional[Set[str]] = None
         clob_open: List[Dict[str, Any]] = []
@@ -2108,47 +2148,90 @@ class WeatherAutoTrader:
                 oid = str(o.get("order_id") or "")
                 omode = o.get("mode", "paper")
                 age = now - float(o.get("created_ts") or now)
+                is_sniper = (o.get("order_style") == "maker_sniper")
+                order_ttl = sniper_ttl if is_sniper else ttl
+                tid = str(o.get("token_id") or "")
+                old_px = float(o.get("price") or 0.0)
+                mkt_bid = float(bids_map.get(tid) or 0.0)
+                mkt_ask = float(live_books_by_token.get(tid) or 0.0)
+
+                # Cek Auto Re-Quote untuk Maker Sniper bila bid kita tersalip bid pasar yang lebih tinggi (usia >= 90 detik)
+                should_requote = False
+                if is_sniper and age >= 90 and mkt_bid > (old_px + 0.0005):
+                    tick = float(o.get("tick_size") or 0.01)
+                    cand_px = round_to_tick(mkt_bid + tick, tick)
+                    wprob = float(o.get("win_probability_pct") or 98.0)
+                    if (
+                        cand_px <= 0.965
+                        and (mkt_ask <= 0.0 or cand_px < mkt_ask)
+                        and (wprob - cand_px * 100.0) >= 1.5
+                    ):
+                        should_requote = True
 
                 if omode == "live":
                     handled_live_ids.add(oid)
                     if live_open_ids is not None and oid and oid not in live_open_ids:
                         o["status"] = "FILLED"
                         o["filled_at_wib"] = _wib_now_str()
-                        self._mark_bought(str(o.get("order_key") or ""), str(o.get("token_id") or ""))
+                        self._mark_bought(str(o.get("order_key") or ""), tid)
                         self.trade_history.insert(0, dict(o))
-                        self._log("INFO", f"[LIVE TERISI] {o['event_title']} | {o['bracket']} {o['action']} @ ${o['price']:.3f} (${o['cost_usd']:.2f})", category="ORDER")
+                        self._log("INFO", f"[LIVE TERISI] {o['event_title']} | {o['bracket']} {o['action']} @ ${old_px:.3f} (${o['cost_usd']:.2f})", category="ORDER")
                         changed = True
                         continue
-                    if age >= ttl:
+                    if should_requote:
+                        ok, msg = self.live_client.cancel_order(oid)
+                        if ok:
+                            canceled_clob_any = True
+                            o["status"] = "CANCELED_REQUOTE"
+                            o["canceled_at_wib"] = _wib_now_str()
+                            self.trade_history.insert(0, dict(o))
+                            self._log(
+                                "INFO",
+                                f"[LIVE MAKER SNIPER RE-QUOTE] {o['event_title']} ({o['bracket']}): Bid ${old_px:.3f} tersalip bid pasar ${mkt_bid:.3f} — batal agar langsung antre ulang di atasnya.",
+                                category="ORDER",
+                            )
+                            changed = True
+                            continue
+                    if age >= order_ttl:
                         ok, msg = self.live_client.cancel_order(oid)
                         if ok:
                             canceled_clob_any = True
                         o["status"] = "CANCELED_TTL"
                         o["canceled_at_wib"] = _wib_now_str()
                         self.trade_history.insert(0, dict(o))
-                        self._log("WARN", f"[LIVE AUTO-CANCEL {int(ttl/60)}m] {o['event_title']} ({o['bracket']}): {msg}", category="ORDER")
+                        self._log("WARN", f"[LIVE AUTO-CANCEL {int(order_ttl/60)}m] {o['event_title']} ({o['bracket']}): {msg}", category="ORDER")
                         changed = True
                         continue
                     still_open.append(o)
                 else:
                     # Mode PAPER: cek apakah best_ask pasar menyentuh harga limit Maker kita
-                    tid = str(o.get("token_id") or "")
-                    mkt_ask = live_books_by_token.get(tid)
-                    if mkt_ask is not None and mkt_ask > 0 and mkt_ask <= float(o["price"]):
+                    if mkt_ask > 0 and mkt_ask <= old_px:
                         o["status"] = "FILLED"
                         o["filled_at_wib"] = _wib_now_str()
-                        self._mark_bought(str(o.get("order_key") or ""), str(o.get("token_id") or ""))
+                        self._mark_bought(str(o.get("order_key") or ""), tid)
                         self.trade_history.insert(0, dict(o))
-                        self._log("INFO", f"[PAPER MAKER TERISI] {o['event_title']} | {o['bracket']} {o['action']} @ ${o['price']:.3f} (${o['cost_usd']:.2f})", category="ORDER")
+                        self._log("INFO", f"[PAPER MAKER TERISI] {o['event_title']} | {o['bracket']} {o['action']} @ ${old_px:.3f} (${o['cost_usd']:.2f})", category="ORDER")
                         changed = True
                         continue
-                    if age >= ttl:
+                    if should_requote:
+                        self.paper_balance_usd = round(self.paper_balance_usd + float(o.get("cost_usd") or 0.0), 4)
+                        o["status"] = "CANCELED_REQUOTE"
+                        o["canceled_at_wib"] = _wib_now_str()
+                        self.trade_history.insert(0, dict(o))
+                        self._log(
+                            "INFO",
+                            f"[PAPER MAKER SNIPER RE-QUOTE] {o['event_title']} ({o['bracket']}): Bid ${old_px:.3f} tersalip bid pasar ${mkt_bid:.3f} — batal & siap antre ulang.",
+                            category="ORDER",
+                        )
+                        changed = True
+                        continue
+                    if age >= order_ttl:
                         # Kembalikan saldo paper yang tertahan
                         self.paper_balance_usd = round(self.paper_balance_usd + float(o.get("cost_usd") or 0.0), 4)
                         o["status"] = "CANCELED_TTL"
                         o["canceled_at_wib"] = _wib_now_str()
                         self.trade_history.insert(0, dict(o))
-                        self._log("WARN", f"[PAPER AUTO-CANCEL {int(ttl/60)}m] {o['event_title']} ({o['bracket']}) tidak terisi — dana ${o['cost_usd']:.2f} dikembalikan.", category="ORDER")
+                        self._log("WARN", f"[PAPER AUTO-CANCEL {int(order_ttl/60)}m] {o['event_title']} ({o['bracket']}) tidak terisi — dana ${o['cost_usd']:.2f} dikembalikan.", category="ORDER")
                         changed = True
                         continue
                     still_open.append(o)
@@ -2156,7 +2239,7 @@ class WeatherAutoTrader:
             self.open_orders = still_open
             self.trade_history = self.trade_history[:300]
 
-        # Sapu bersih order BUY menggantung langsung di Polymarket CLOB (>= 15 menit) yang belum tercatat lokal
+        # Sapu bersih order BUY menggantung langsung di Polymarket CLOB (>= sniper_ttl 45m) yang belum tercatat lokal
         if mode == "live" and self.live_client.connected and clob_open:
             for co in clob_open:
                 coid = str(co.get("order_id") or co.get("id") or "")
@@ -2165,7 +2248,7 @@ class WeatherAutoTrader:
                 if str(co.get("side") or "").upper() != "BUY":
                     continue
                 c_ts = float(co.get("created_ts") or 0.0)
-                if c_ts > 0 and (now - c_ts) >= ttl:
+                if c_ts > 0 and (now - c_ts) >= sniper_ttl:
                     age_min = int((now - c_ts) / 60.0)
                     ok_c, msg_c = self.live_client.cancel_order(coid)
                     if ok_c:
@@ -2422,6 +2505,7 @@ class WeatherAutoTrader:
                 "lock_verified": lock_tag,
                 "win_probability_pct": win_prob,
                 "price": exec_price,
+                "tick_size": tick_size,
                 "shares": shares,
                 "cost_usd": actual_cost,
                 "est_profit_usd": est_profit,
@@ -3185,16 +3269,19 @@ class WeatherAutoTrader:
                         },
                     )
 
-            # Kumpulkan harga ask live per token untuk reconcile PAPER Maker order
+            # Kumpulkan harga ask & bid live per token untuk reconcile PAPER fill & Auto Re-Quote Maker Sniper
             live_asks: Dict[str, float] = {}
+            live_bids: Dict[str, float] = {}
             for ev in dataset.get("events", []):
                 for b in ev.get("brackets", []):
                     if b.get("yes_token_id"):
                         live_asks[str(b["yes_token_id"])] = float(b.get("yes_ask") or 0.0)
+                        live_bids[str(b["yes_token_id"])] = float(b.get("yes_best_bid") or 0.0)
                     if b.get("no_token_id"):
                         live_asks[str(b["no_token_id"])] = float(b.get("no_ask") or 0.0)
+                        live_bids[str(b["no_token_id"])] = float(b.get("no_best_bid") or 0.0)
 
-            self._reconcile_open_orders(live_asks)
+            self._reconcile_open_orders(live_asks, live_bids)
 
             top_picks = (gemini_res or {}).get("top_picks") or []
             pos_actions = (gemini_res or {}).get("position_actions") or []
