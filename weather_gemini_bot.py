@@ -1051,11 +1051,14 @@ def collect_weather_intelligence(
             is_neg_risk = bool(m.get("negRisk") or ev.get("negRisk"))
             tick_sz = float(m.get("orderPriceMinTickSize") or 0.01)
             min_ord_sz = float(m.get("orderMinSize") or 5.0)
+            brk_vol_24h = float(m.get("volume24hr") or m.get("volumeNum") or m.get("volume") or 0.0)
+            ev_vol_24h = float(x.get("volume_24h") or ev.get("volume24hr") or ev.get("volume") or 0.0)
 
             brackets_summary.append({
                 "label": label,
                 "lo": lo,
                 "hi": hi,
+                "volume_24h": round(brk_vol_24h, 1),
                 "yes_token_id": yes_tid,
                 "no_token_id": no_tid,
                 "neg_risk": is_neg_risk,
@@ -1146,7 +1149,10 @@ def collect_weather_intelligence(
                 extra_reason = ""
 
                 # Jalur 2 (Upgrade #1): MAKER SNIPER 0% FEE — jika Ask kemahalan / spread lebar, antre pasif di Bid+1 tick!
+                # Filter Volume Nyata: wajib event >= $3.000 & bracket >= $300 agar tidak parkir di pasar mati ($0-$90/hari)!
                 if not taker_ok:
+                    if ev_vol_24h < 3000.0 or brk_vol_24h < 300.0:
+                        return
                     b_bid = float(sim["best_bid"] or 0.0)
                     b_ask = float(sim["best_ask"] or 0.0)
                     min_maker_bid = 0.50 if is_math else float(rp["min_best_bid"])
@@ -1902,31 +1908,39 @@ def validate_and_filter_gemini_picks(
         post_only_forced = False
 
         # Upgrade #1 (MAKER SNIPER 0% FEE): Jika meteorologi & kesehatan Bid 100% LOLOS namun Ask kemahalan / spread lebar!
+        # Filter Volume Nyata: wajib event >= $3.000 & bracket >= $300 agar tidak antre di pasar sepi ($0-$90/hari)!
         if not meteo_fails and ask_fails:
-            min_maker_bid = 0.50 if is_math_lock else float(rp["min_best_bid"])
-            max_maker_ev_px = (ai_prob - 1.5) / 100.0
-            if best_bid >= min_maker_bid and best_ask > (best_bid + exec_tick_size):
-                raw_mpx = min(best_bid + exec_tick_size, best_ask - exec_tick_size, max_maker_ev_px, 0.965)
-                maker_px = round_price_to_tick(raw_mpx, exec_tick_size)
-                maker_edge = round(ai_prob - (maker_px * 100.0), 2)
-                if 0.50 <= maker_px <= 0.965 and maker_px >= best_bid and maker_px < best_ask and maker_edge >= 1.5:
-                    m_shares = math.floor((alloc_cap_usd / maker_px) * 100.0) / 100.0
-                    m_cost = round(m_shares * maker_px, 2)
-                    m_prof = round(m_shares * (1.0 - maker_px), 2)
-                    m_ev_usd, m_ev_pct = calc_expected_value(ai_prob, m_cost, m_prof)
-                    if m_cost >= min_buy and m_prof >= min_prof and m_ev_usd > 0.0:
-                        execution_mode = "maker_sniper"
-                        post_only_forced = True
-                        safe_buy_usd = m_cost
-                        safe_vwap = maker_px
-                        safe_limit = maker_px
-                        safe_liq_usd = m_cost
-                        safe_shares = m_shares
-                        safe_profit = m_prof
-                        safe_be_pct = round(maker_px * 100.0, 2)
-                        ev_usd, ev_pct = m_ev_usd, m_ev_pct
-                        full_safe = True
-                        ask_fails = []
+            ev_vol_f = float(ev.get("volume_24h") or 0.0)
+            brk_vol_f = float(bracket_obj.get("volume_24h") or 0.0)
+            if ev_vol_f < 3000.0 or brk_vol_f < 300.0:
+                ask_fails.append(
+                    f"Volume pasar terlalu sepi untuk Maker Sniper (bracket ${brk_vol_f:.0f} < $300 / event ${ev_vol_f:.0f} < $3.000) — risiko antrian tidak pernah terisi"
+                )
+            else:
+                min_maker_bid = 0.50 if is_math_lock else float(rp["min_best_bid"])
+                max_maker_ev_px = (ai_prob - 1.5) / 100.0
+                if best_bid >= min_maker_bid and best_ask > (best_bid + exec_tick_size):
+                    raw_mpx = min(best_bid + exec_tick_size, best_ask - exec_tick_size, max_maker_ev_px, 0.965)
+                    maker_px = round_price_to_tick(raw_mpx, exec_tick_size)
+                    maker_edge = round(ai_prob - (maker_px * 100.0), 2)
+                    if 0.50 <= maker_px <= 0.965 and maker_px >= best_bid and maker_px < best_ask and maker_edge >= 1.5:
+                        m_shares = math.floor((alloc_cap_usd / maker_px) * 100.0) / 100.0
+                        m_cost = round(m_shares * maker_px, 2)
+                        m_prof = round(m_shares * (1.0 - maker_px), 2)
+                        m_ev_usd, m_ev_pct = calc_expected_value(ai_prob, m_cost, m_prof)
+                        if m_cost >= min_buy and m_prof >= min_prof and m_ev_usd > 0.0:
+                            execution_mode = "maker_sniper"
+                            post_only_forced = True
+                            safe_buy_usd = m_cost
+                            safe_vwap = maker_px
+                            safe_limit = maker_px
+                            safe_liq_usd = m_cost
+                            safe_shares = m_shares
+                            safe_profit = m_prof
+                            safe_be_pct = round(maker_px * 100.0, 2)
+                            ev_usd, ev_pct = m_ev_usd, m_ev_pct
+                            full_safe = True
+                            ask_fails = []
 
         reasons_fail = meteo_fails + ask_fails
         if reasons_fail:
@@ -2165,17 +2179,20 @@ def validate_and_filter_gemini_picks(
 
 
 def _event_has_tradable_bracket(ev: Dict[str, Any]) -> bool:
+    ev_vol = float(ev.get("volume_24h") or 0.0)
     for b in ev.get("brackets") or []:
-        # Jalur Taker normal
+        # Jalur Taker normal (tanpa batas volume karena Ask sudah nyata di orderbook)
         if (b.get("yes_safe_buy_usd", 0) >= 5.0 and b.get("yes_safe_profit", 0) >= 0.20 and 0.05 <= b.get("yes_ask", 0) <= 0.985):
             return True
         if (b.get("no_safe_buy_usd", 0) >= 5.0 and b.get("no_safe_profit", 0) >= 0.20 and 0.05 <= b.get("no_ask", 0) <= 0.985):
             return True
-        # Jalur Maker Sniper 0% Fee (Bid sehat + ruang antre di bawah Ask)
-        if (0.50 <= float(b.get("yes_best_bid") or 0) <= 0.955 and float(b.get("yes_ask") or 0) > float(b.get("yes_best_bid") or 0) + 0.015 and float(b.get("yes_bid_depth_5c_usd") or 0) >= 8.0):
-            return True
-        if (0.50 <= float(b.get("no_best_bid") or 0) <= 0.955 and float(b.get("no_ask") or 0) > float(b.get("no_best_bid") or 0) + 0.015 and float(b.get("no_bid_depth_5c_usd") or 0) >= 8.0):
-            return True
+        # Jalur Maker Sniper 0% Fee (Bid sehat + ruang antre + volume nyata event >= $3.000 & bracket >= $300)
+        brk_vol = float(b.get("volume_24h") or 0.0)
+        if ev_vol >= 3000.0 and brk_vol >= 300.0:
+            if (0.50 <= float(b.get("yes_best_bid") or 0) <= 0.955 and float(b.get("yes_ask") or 0) > float(b.get("yes_best_bid") or 0) + 0.015 and float(b.get("yes_bid_depth_5c_usd") or 0) >= 8.0):
+                return True
+            if (0.50 <= float(b.get("no_best_bid") or 0) <= 0.955 and float(b.get("no_ask") or 0) > float(b.get("no_best_bid") or 0) + 0.015 and float(b.get("no_bid_depth_5c_usd") or 0) >= 8.0):
+                return True
     return False
 
 
@@ -2192,20 +2209,25 @@ def _strip_internal_event_fields(ev: Dict[str, Any]) -> Dict[str, Any]:
 def _slim_event_for_gemini(ev: Dict[str, Any]) -> Dict[str, Any]:
     """
     Pangkas bracket mati/tidak likuid sebelum dikirim ke Gemini 4 agar ukuran prompt ~75% lebih ramping
-    dan audit selesai dalam 15-35 detik (tetap mempertahankan kandidat Taker & Maker Sniper 0% Fee).
+    dan audit selesai dalam 15-35 detik (tetap mempertahankan kandidat Taker & Maker Sniper bervolume nyata).
     """
     out = dict(ev)
+    ev_vol = float(ev.get("volume_24h") or 0.0)
     kept = []
     for b in (ev.get("brackets") or []):
         yes_ok = (0.60 <= float(b.get("yes_ask") or 0.0) <= 0.985) and float(b.get("yes_safe_buy_usd") or 0.0) >= 5.0
         no_ok = (0.60 <= float(b.get("no_ask") or 0.0) <= 0.985) and float(b.get("no_safe_buy_usd") or 0.0) >= 5.0
+        brk_vol = float(b.get("volume_24h") or 0.0)
+        vol_maker_ok = (ev_vol >= 3000.0 and brk_vol >= 300.0)
         yes_maker_ok = (
-            0.50 <= float(b.get("yes_best_bid") or 0.0) <= 0.955
+            vol_maker_ok
+            and 0.50 <= float(b.get("yes_best_bid") or 0.0) <= 0.955
             and float(b.get("yes_ask") or 0.0) > float(b.get("yes_best_bid") or 0.0) + 0.015
             and float(b.get("yes_bid_depth_5c_usd") or 0.0) >= 8.0
         )
         no_maker_ok = (
-            0.50 <= float(b.get("no_best_bid") or 0.0) <= 0.955
+            vol_maker_ok
+            and 0.50 <= float(b.get("no_best_bid") or 0.0) <= 0.955
             and float(b.get("no_ask") or 0.0) > float(b.get("no_best_bid") or 0.0) + 0.015
             and float(b.get("no_bid_depth_5c_usd") or 0.0) >= 8.0
         )
