@@ -1,0 +1,10 @@
+.env
+*.json
+__pycache__/
+*.pyc
+.git/
+overnight_bot.py
+scanner.py
+server.py
+README.md
+deploy_gcp.sh

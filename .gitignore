@@ -1,0 +1,12 @@
+# Jangan pernah commit kredensial atau API key
+.env
+.env.*
+!.env.example
+
+# Output scan sementara & cache Python
+*.json
+__pycache__/
+*.pyc
+.venv/
+venv/
+.DS_Store

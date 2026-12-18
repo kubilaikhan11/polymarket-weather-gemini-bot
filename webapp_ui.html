@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Polymarket Weather 24h + Gemini AI Analyzer</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --surface: #f1f5f9;
+      --border: #e2e8f0;
+      --fg: #0f172a;
+      --muted: #475569;
+      --primary: #0f766e;
+      --primary-fg: #ffffff;
+      --success: #15803d;
+      --warning: #b45309;
+      --error: #b91c1c;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1117;
+        --card: #121a24;
+        --surface: #1a2432;
+        --border: #263447;
+        --fg: #f1f5f9;
+        --muted: #94a3b8;
+        --primary: #14b8a6;
+        --primary-fg: #042f2e;
+        --success: #4ade80;
+        --warning: #fbbf24;
+        --error: #f87171;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      line-height: 1.5;
+      font-size: 14px;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 20px 16px 40px; }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end;
+      gap: 16px; border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 20px;
+    }
+    h1 { margin: 4px 0 6px; font-size: 22px; letter-spacing: -0.02em; }
+    h2 { margin: 0 0 6px; font-size: 16px; }
+    .muted { color: var(--muted); font-size: 12.5px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    input, select {
+      background: var(--card); color: var(--fg); border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px 10px; font-size: 13px;
+    }
+    button.primary {
+      background: var(--primary); color: var(--primary-fg); border: none;
+      border-radius: 8px; padding: 9px 14px; font-weight: 600; font-size: 13px; cursor: pointer;
+    }
+    button.primary:disabled { opacity: 0.6; cursor: wait; }
+    .grid4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 16px; margin-bottom: 16px;
+    }
+    .stat-val { font-size: 20px; font-weight: 700; margin-top: 4px; }
+    .badge {
+      display: inline-block; font-size: 12px; font-weight: 600;
+      padding: 3px 9px; border-radius: 6px; background: var(--surface); border: 1px solid var(--border);
+    }
+    .ok { color: var(--success); }
+    .warn { color: var(--warning); }
+    .err { color: var(--error); }
+    .pick-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--border); padding-bottom: 12px; margin-bottom: 12px; }
+    .pick-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 12px; }
+    .mini { background: var(--surface); border-radius: 8px; padding: 10px 12px; }
+    .btn-link {
+      display: inline-block; text-decoration: none; background: var(--primary); color: var(--primary-fg);
+      padding: 7px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 600;
+    }
+    .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; }
+    table { width: 100%; border-collapse: collapse; min-width: 720px; font-size: 12.5px; }
+    th, td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+    th { background: var(--surface); color: var(--muted); font-weight: 600; }
+    td.num, th.num { text-align: right; }
+    .banner { background: var(--surface); border-left: 3px solid var(--primary); padding: 12px 14px; border-radius: 8px; margin-bottom: 14px; font-size: 13px; }
+    .caution { background: var(--surface); border-left: 3px solid var(--warning); padding: 10px 12px; border-radius: 8px; margin-top: 10px; font-size: 12.5px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <div class="muted">Polymarket Live Weather &lt;24 Jam &middot; METAR Resmi + Open-Meteo + Gemini AI</div>
+        <h1>Radar Cuaca 24-Jam &amp; Analisa Gemini</h1>
+        <div id="status-line" class="muted mono">Memuat scan live pertama...</div>
+      </div>
+      <div class="controls">
+        <label class="muted">Modal ($)
+          <input id="inp-cap" type="number" min="10" max="10000" step="10" value="100" style="width:82px" />
+        </label>
+        <label class="muted">Kota
+          <select id="inp-events">
+            <option value="20">20 Kota</option>
+            <option value="35" selected>35 Kota</option>
+            <option value="50">50 Kota</option>
+          </select>
+        </label>
+        <label class="muted">Model
+          <select id="inp-model">
+            <option value="gemini-3-flash-preview" selected>gemini-3-flash-preview</option>
+            <option value="gemini-flash-lite-latest">gemini-flash-lite-latest</option>
+            <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
+            <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
+          </select>
+        </label>
+        <button id="btn-scan" class="primary" type="button">Scan Live + Analisa Gemini</button>
+      </div>
+    </header>
+
+    <section class="grid4">
+      <div class="card" style="margin:0">
+        <div class="muted">Status Gemini API</div>
+        <div id="kpi-gemini" class="stat-val">Menunggu...</div>
+        <div id="kpi-model" class="muted">-</div>
+      </div>
+      <div class="card" style="margin:0">
+        <div class="muted">Event Cuaca &lt;24 Jam</div>
+        <div id="kpi-events" class="stat-val mono">-</div>
+        <div id="kpi-time" class="muted">-</div>
+      </div>
+      <div class="card" style="margin:0">
+        <div class="muted">Rekomendasi Gemini</div>
+        <div id="kpi-picks" class="stat-val mono ok">-</div>
+        <div class="muted">Probabilitas menang tinggi</div>
+      </div>
+      <div class="card" style="margin:0">
+        <div class="muted">Detektor Lock-In Otomatis</div>
+        <div id="kpi-det" class="stat-val mono">-</div>
+        <div class="muted">Aturan fisika METAR resmi</div>
+      </div>
+    </section>
+
+    <section id="gemini-section" class="card">
+      <h2>Saran Pembelian Detail — Analisa Gemini AI</h2>
+      <div id="gemini-summary" class="banner">Sedang menarik data METAR resmi, Open-Meteo (suhu, sunset, awan, angin), orderbook CLOB, lalu mengirim ke Gemini...</div>
+      <div id="gemini-picks"></div>
+    </section>
+
+    <section id="detector-section" class="card">
+      <h2>Detektor Lock-In Meteorologi (Verifikasi Matematis)</h2>
+      <div id="detector-list" class="muted">Memuat...</div>
+    </section>
+
+    <section class="card">
+      <h2>Semua Market Cuaca Aktif (&lt; 24 Jam)</h2>
+      <p class="muted" style="margin-top:0">Diurutkan berdasarkan waktu resolusi tercepat (sisa jam paling sedikit di atas).</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Kota &amp; Event (ICAO)</th>
+              <th class="num">Jam Lokal / Sunset</th>
+              <th class="num">Sisa Jam</th>
+              <th class="num">METAR Maks</th>
+              <th class="num">Terbaru</th>
+              <th class="num">Prakiraan Sisa</th>
+              <th class="num">Awan / Angin</th>
+              <th class="num">Aksi</th>
+            </tr>
+          </thead>
+          <tbody id="cities-body"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const fmt = (n, d = 2) => (n == null || isNaN(n)) ? "-" : Number(n).toLocaleString("id-ID", { minimumFractionDigits: d, maximumFractionDigits: d });
+
+    async function loadScan(force = false) {
+      const btn = document.getElementById("btn-scan");
+      const cap = document.getElementById("inp-cap").value || 100;
+      const evs = document.getElementById("inp-events").value || 35;
+      const model = document.getElementById("inp-model").value || "gemini-2.5-flash";
+
+      btn.disabled = true;
+      btn.textContent = "Memindai & Menganalisa...";
+      document.getElementById("status-line").textContent = "Menarik METAR resmi + Open-Meteo + CLOB + Gemini API...";
+
+      try {
+        const res = await fetch(`/api/analyze?capital=${encodeURIComponent(cap)}&max_events=${encodeURIComponent(evs)}&model=${encodeURIComponent(model)}&force=${force ? 1 : 0}`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Gagal memproses scan");
+        renderData(data);
+      } catch (err) {
+        document.getElementById("status-line").textContent = "Error: " + err.message;
+        document.getElementById("gemini-summary").textContent = "Terjadi kesalahan: " + err.message;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Scan Live + Analisa Gemini";
+      }
+    }
+
+    function renderData(d) {
+      document.getElementById("status-line").textContent =
+        `Terakhir scan: ${d.scanned_at_utc} (${d.total_seconds}s${d.from_cache ? ", cache " + d.cache_age_sec + "s" : ", LIVE"}) · Modal simulasi $${fmt(d.budget_usd, 0)}`;
+
+      const gEl = document.getElementById("kpi-gemini");
+      if (d.gemini_enabled && d.gemini_analysis && !d.gemini_analysis.error) {
+        gEl.textContent = "AKTIF";
+        gEl.className = "stat-val ok";
+      } else if (d.gemini_enabled && d.gemini_analysis && d.gemini_analysis.error) {
+        gEl.textContent = "ERROR API";
+        gEl.className = "stat-val err";
+      } else {
+        gEl.textContent = "KEY BELUM DISET";
+        gEl.className = "stat-val warn";
+      }
+      document.getElementById("kpi-model").textContent = d.gemini_model || "-";
+      document.getElementById("kpi-events").textContent = d.events_analyzed;
+      document.getElementById("kpi-time").textContent = `Scan data: ${d.scan_seconds}s`;
+
+      const picks = (d.gemini_analysis && Array.isArray(d.gemini_analysis.top_picks)) ? d.gemini_analysis.top_picks : [];
+      document.getElementById("kpi-picks").textContent = picks.length;
+      document.getElementById("kpi-det").textContent = d.high_prob_bets_count;
+
+      // Render Gemini Picks
+      const sumEl = document.getElementById("gemini-summary");
+      const picksEl = document.getElementById("gemini-picks");
+      if (!d.gemini_enabled) {
+        sumEl.innerHTML = `<strong>GEMINI_API_KEY belum terpasang di environment Cloud Run / .env.</strong> Tambahkan variabel <code>GEMINI_API_KEY</code> (dari Google AI Studio) agar Gemini otomatis menganalisa seluruh data cuaca di bawah ini secara real-time.`;
+        picksEl.innerHTML = "";
+      } else if (d.gemini_analysis && d.gemini_analysis.error) {
+        sumEl.innerHTML = `<strong class="err">Gagal memanggil Gemini API:</strong> ${d.gemini_analysis.error}`;
+        picksEl.innerHTML = "";
+      } else {
+        sumEl.textContent = (d.gemini_analysis && d.gemini_analysis.summary_id) || "Analisa selesai.";
+        if (!picks.length) {
+          picksEl.innerHTML = `<p class="muted">Gemini menilai belum ada bet cuaca dengan probabilitas >= 94% dan profit bersih positif saat ini.</p>`;
+        } else {
+          picksEl.innerHTML = picks.map((p, i) => {
+            const recUsd = p.recommended_buy_usd != null ? Number(p.recommended_buy_usd) : Number(d.budget_usd);
+            const limPrice = p.max_limit_price != null ? p.max_limit_price : p.vwap_price;
+            const thinWarn = recUsd < Number(d.budget_usd) * 0.95
+              ? `<div class="caution" style="margin-bottom:10px;border-left-color:var(--error)"><strong>Proteksi Slippage Aktif:</strong> Di harga wajar (&le; $${fmt(limPrice, 3)}) orderbook hanya menampung <strong>$${fmt(recUsd, 2)}</strong>. Pasang <strong>Limit Order</strong> di $${fmt(limPrice, 3)} untuk maks $${fmt(recUsd, 2)} saja — JANGAN paksa $${fmt(d.budget_usd, 0)} pakai Market Order!</div>`
+              : "";
+            return `
+            <div class="card" style="background:var(--bg);margin-bottom:12px">
+              <div class="pick-head">
+                <div>
+                  <span class="badge ok">#${p.rank || i + 1} · ${p.action} '${p.bracket}'</span>
+                  <span class="badge mono">${p.icao || "-"} · Sisa ${fmt(p.hours_remaining, 1)} jam</span>
+                  <span class="badge">${p.risk_level || "-"}</span>
+                  <h2 style="margin-top:8px">${p.event_title}</h2>
+                </div>
+                ${p.url ? `<a class="btn-link" href="${p.url}" target="_blank" rel="noopener">Buka Polymarket &rarr;</a>` : ""}
+              </div>
+              ${thinWarn}
+              <div class="pick-metrics">
+                <div class="mini">
+                  <div class="muted">Peluang Menang (Gemini)</div>
+                  <div class="stat-val mono ok">${fmt(p.win_probability_pct, 1)}%</div>
+                </div>
+                <div class="mini">
+                  <div class="muted">Saran Beli Aman (Limit &le; $${fmt(limPrice, 3)})</div>
+                  <div class="stat-val mono" style="font-size:17px">$${fmt(recUsd, 2)} <span class="muted">(${fmt(p.shares_to_buy, 1)} sh)</span></div>
+                </div>
+                <div class="mini">
+                  <div class="muted">Est. Profit Bersih (Nominal Aman)</div>
+                  <div class="stat-val mono ok">+$${fmt(p.est_net_profit_usd, 2)}</div>
+                </div>
+                <div class="mini">
+                  <div class="muted">Likuiditas Harga Wajar</div>
+                  <div class="stat-val mono" style="font-size:16px">${p.safe_liquidity_usd != null ? "$" + fmt(p.safe_liquidity_usd, 1) : (p.fillable_budget ? '<span class="ok">Cukup Penuh</span>' : '<span class="warn">Tipis</span>')}</div>
+                </div>
+              </div>
+              <div><strong>Analisa Gemini:</strong> ${p.reasoning_id || ""}</div>
+              ${p.caution_id ? `<div class="caution"><strong>Waspada:</strong> ${p.caution_id}</div>` : ""}
+            </div>
+          `;
+          }).join("");
+        }
+      }
+
+      // Render Deterministic Lock-In Detector
+      const detEl = document.getElementById("detector-list");
+      const bets = d.high_prob_bets || [];
+      if (!bets.length) {
+        detEl.innerHTML = `<p class="muted">Belum ada lock-in matematis murni dengan profit bersih positif di detik ini (cek analisa Gemini di atas untuk peluang probabilitas tinggi lainnya).</p>`;
+      } else {
+        detEl.innerHTML = bets.slice(0, 8).map((b) => `
+          <div style="padding:10px 0;border-bottom:1px solid var(--border)">
+            <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">
+              <strong>[${b.side}] ${b.event_title} — '${b.bracket}' (${b.icao})</strong>
+              <span class="mono ok">Est. ${fmt(b.est_win_prob_pct, 1)}% · Profit $${fmt(d.budget_usd, 0)}: +$${fmt(b.sim_100.net_profit_if_win_usd, 2)}</span>
+            </div>
+            <div class="muted" style="margin-top:4px">${b.reason} <a href="${b.url}" target="_blank" style="color:var(--primary)">Buka &rarr;</a></div>
+          </div>
+        `).join("");
+      }
+
+      // Render Cities Table
+      const evs = [...(d.events || [])].sort((a, b) => a.hours_remaining - b.hours_remaining);
+      document.getElementById("cities-body").innerHTML = evs.map((e) => `
+        <tr>
+          <td><strong>${e.event_title}</strong><div class="muted mono">${e.icao} · ${e.timezone || ""}</div></td>
+          <td class="num mono">${(e.local_now || "").slice(-5)} / ${e.sunset_local || "-"}</td>
+          <td class="num mono">${fmt(e.hours_remaining, 1)} jam</td>
+          <td class="num mono">${e.metar_obs_max != null ? fmt(e.metar_obs_max, 1) + "°" + e.unit : "-"}</td>
+          <td class="num mono">${e.latest_temp != null ? fmt(e.latest_temp, 1) + "°" + e.unit : "-"}</td>
+          <td class="num mono">${e.fc_rem_max != null ? fmt(e.fc_rem_max, 1) + "°" + e.unit : "-"}</td>
+          <td class="num mono">${e.cloud_cover_pct != null ? e.cloud_cover_pct + "%" : "-"} / ${e.wind_kmh != null ? fmt(e.wind_kmh, 0) + " km/j" : "-"}</td>
+          <td class="num"><a href="${e.url}" target="_blank" style="color:var(--primary)">Buka</a></td>
+        </tr>
+      `).join("");
+    }
+
+    document.getElementById("btn-scan").addEventListener("click", () => loadScan(true));
+    loadScan(false);
+  </script>
+</body>
+</html>
