@@ -297,6 +297,12 @@
               <option value="0">OFF (Plafon Tetap)</option>
             </select>
           </label>
+          <label class="muted">Profil Risiko:
+            <select id="sel-risk-profile" title="Ketat ~99% = pengaturan default saat ini (8-Gate penuh); Agresif Terukur = ambang &ge;96% +EV &amp; margin suhu lebih rapat agar peluang harian lebih banyak">
+              <option value="strict" selected>Ketat ~99% (Default)</option>
+              <option value="aggressive">Agresif Terukur (&ge;96%, +EV)</option>
+            </select>
+          </label>
           <label class="muted">Trigger Gemini:
             <select id="sel-smart-trigger" title="Penuh = audit semua kota matang tiap siklus (default); Smart Pre-Trigger = panggil Gemini hanya saat ada kandidat deterministik / posisi berubah (hemat ~90% API)">
               <option value="0" selected>Penuh (Default)</option>
@@ -697,7 +703,8 @@
 
       try {
         const autoComp = (document.getElementById("sel-auto-compound")?.value ?? "1") === "1" ? 1 : 0;
-        const res = await fetch(`/api/analyze?capital=${encodeURIComponent(cap)}&auto_compound=${autoComp}&max_events=${encodeURIComponent(evs)}&model=${encodeURIComponent(model)}&force=${force ? 1 : 0}`);
+        const riskProf = document.getElementById("sel-risk-profile")?.value || "strict";
+        const res = await fetch(`/api/analyze?capital=${encodeURIComponent(cap)}&auto_compound=${autoComp}&max_events=${encodeURIComponent(evs)}&model=${encodeURIComponent(model)}&risk_profile=${encodeURIComponent(riskProf)}&force=${force ? 1 : 0}`);
         if (res.status === 401) {
           window.location.href = "/login";
           return;
@@ -720,8 +727,12 @@
 
     function renderData(d, trigger = "daemon") {
       const modeTag = trigger === "manual" ? "Scan Manual" : "Auto-Scan Server 5m";
+      const rp = String(d.risk_profile || (botStatus && botStatus.config && botStatus.config.risk_profile) || "strict").toLowerCase();
+      const isAggr = rp === "aggressive";
+      const rpLabel = isAggr ? "AGRESIF ≥96%" : "KETAT ~99%";
+      const minProbTxt = isAggr ? "96,0%" : "98,5%";
       document.getElementById("status-line").textContent =
-        `${modeTag} · ${fmtWib(d.scanned_at_utc)} (${d.total_seconds}s · ${d.events_analyzed} kota${d.from_cache ? ", snapshot server" : ", LIVE"}) · Modal $${fmt(d.budget_usd, 0)}`;
+        `${modeTag} [${rpLabel}] · ${fmtWib(d.scanned_at_utc)} (${d.total_seconds}s · ${d.events_analyzed} kota${d.from_cache ? ", snapshot server" : ", LIVE"}) · Modal $${fmt(d.budget_usd, 0)}`;
 
       const gEl = document.getElementById("kpi-gemini");
       if (d.gemini_enabled && d.gemini_analysis && d.gemini_analysis.skipped_gemini) {
@@ -747,10 +758,10 @@
       const picks = (d.gemini_analysis && Array.isArray(d.gemini_analysis.top_picks)) ? d.gemini_analysis.top_picks : [];
       const rejected = (d.gemini_analysis && Array.isArray(d.gemini_analysis.rejected_picks)) ? d.gemini_analysis.rejected_picks : [];
       document.getElementById("kpi-picks").textContent = picks.length;
-      document.getElementById("kpi-rej").textContent = rejected.length ? `${rejected.length} kandidat ditolak firewall` : "7-Gate Anti-Rugi & +EV";
+      document.getElementById("kpi-rej").textContent = rejected.length ? `${rejected.length} kandidat ditolak firewall` : `8-Gate ${rpLabel} & +EV`;
       document.getElementById("kpi-det").textContent = d.high_prob_bets_count;
 
-      // Render Gemini Picks + 7-Gate Firewall Status
+      // Render Gemini Picks + 8-Gate Firewall Status
       const sumEl = document.getElementById("gemini-summary");
       const picksEl = document.getElementById("gemini-picks");
       const rejEl = document.getElementById("gemini-rejected");
@@ -765,7 +776,7 @@
       } else {
         sumEl.textContent = (d.gemini_analysis && d.gemini_analysis.summary_id) || "Analisa selesai.";
         if (!picks.length) {
-          picksEl.innerHTML = `<div class="caution" style="border-left-color:var(--primary);color:var(--fg)"><strong>TAHAN MODAL (0 Transaksi):</strong> Belum ada market cuaca yang lolos Veto Meteorologi + 7-Gate Firewall Akurasi &ge;98,5% + EV positif detik ini. Auto-scan 5 menit akan terus memantau hingga muncul peluang lock-in valid.</div>`;
+          picksEl.innerHTML = `<div class="caution" style="border-left-color:var(--primary);color:var(--fg)"><strong>TAHAN MODAL (0 Transaksi · Profil ${rpLabel}):</strong> Belum ada market cuaca yang lolos Veto Meteorologi + 8-Gate Firewall Akurasi &ge;${minProbTxt} + EV positif detik ini. Auto-scan 5 menit akan terus memantau hingga muncul peluang lock-in valid.</div>`;
         } else {
           picksEl.innerHTML = picks.map((p, i) => {
             const allocCap = p.alloc_cap_usd != null ? Number(p.alloc_cap_usd) : Number(d.budget_usd) * 0.25;
@@ -1006,7 +1017,10 @@
       const txCapTxt = maxTxLim <= 0 ? `${st.today_trades_count} tx (∞)` : `${st.today_trades_count}/${maxTxLim} tx`;
       document.getElementById("bot-exp").textContent = `$${fmt(st.current_exposure_usd, 2)} · ${txCapTxt}`;
       const autoMgrTxt = cfg.auto_manage_positions !== false ? "Auto TP/SL/Add ON" : "TP/SL/Add Saran";
-      document.getElementById("bot-exp-sub").textContent = `Batas Eksposur ${fmt(cfg.max_exposure_pct, 0)}% · Cap Kota 50% · ${autoMgrTxt}`;
+      const rpVal = String(cfg.risk_profile || "strict").toLowerCase();
+      const rpTxt = rpVal === "aggressive" ? "Agresif ≥96%" : "Ketat ~99%";
+      const cityCapTxt = rpVal === "aggressive" ? "55%" : "50%";
+      document.getElementById("bot-exp-sub").textContent = `Profil ${rpTxt} · Maks Exp ${fmt(cfg.max_exposure_pct, 0)}% · Cap Kota ${cityCapTxt} · ${autoMgrTxt}`;
 
       document.getElementById("bot-tick").textContent = `#${st.tick_count} (${fmtCountdown(st.next_tick_in_sec || 0)})`;
       const sm = st.last_scan_summary || {};
@@ -1031,6 +1045,8 @@
         document.getElementById("sel-order-style").value = cfg.order_style || "limit_instant";
         document.getElementById("sel-auto-manage").value = cfg.auto_manage_positions !== false ? "1" : "0";
         document.getElementById("sel-auto-compound").value = isComp ? "1" : "0";
+        const selRp = document.getElementById("sel-risk-profile");
+        if (selRp) selRp.value = rpVal === "aggressive" ? "aggressive" : "strict";
         document.getElementById("sel-smart-trigger").value = cfg.smart_gemini_trigger ? "1" : "0";
         document.getElementById("inp-max-exp").value = cfg.max_exposure_pct || 80;
         document.getElementById("inp-max-daily").value = maxTxLim;
@@ -1237,6 +1253,7 @@
       const style = document.getElementById("sel-order-style").value;
       const autoManage = document.getElementById("sel-auto-manage").value === "1";
       const autoComp = document.getElementById("sel-auto-compound").value === "1";
+      const riskProf = document.getElementById("sel-risk-profile")?.value || "strict";
       const smartTrig = document.getElementById("sel-smart-trigger").value === "1";
       const maxExp = Number(document.getElementById("inp-max-exp").value || 80);
       const rawMaxTx = parseInt(document.getElementById("inp-max-daily").value, 10);
@@ -1250,6 +1267,7 @@
         order_style: style,
         auto_manage_positions: autoManage,
         auto_compounding: autoComp,
+        risk_profile: riskProf,
         smart_gemini_trigger: smartTrig,
         max_exposure_pct: maxExp,
         max_daily_trades: maxTx,

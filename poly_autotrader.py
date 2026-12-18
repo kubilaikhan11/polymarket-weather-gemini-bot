@@ -41,6 +41,7 @@ STATE_FILE = os.environ.get("BOT_STATE_FILE", "/tmp/poly_weather_autotrader_stat
 
 VALID_MODES = ("paper", "live")
 VALID_ORDER_STYLES = ("limit_instant", "maker_post_only")
+VALID_RISK_PROFILES = ("strict", "aggressive")
 
 
 def _utc_now_iso() -> str:
@@ -92,30 +93,35 @@ def _parse_usdc_amount(raw: Any) -> float:
 
 
 def check_polymarket_geoblock(timeout: int = 6) -> Dict[str, Any]:
-    """Cek apakah IP server saat ini diizinkan trading oleh Polymarket CLOB."""
-    try:
-        req = urllib.request.Request(
-            "https://polymarket.com/api/geoblock",
-            headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        return {
-            "checked": True,
-            "blocked": bool(data.get("blocked")),
-            "country": data.get("country") or "UNKNOWN",
-            "region": data.get("region") or "",
-            "ip_ok": not bool(data.get("blocked")),
-        }
-    except Exception as exc:
-        return {
-            "checked": False,
-            "blocked": False,
-            "country": "UNKNOWN",
-            "region": "",
-            "ip_ok": True,
-            "error": str(exc)[:120],
-        }
+    """Cek apakah IP server saat ini diizinkan trading oleh Polymarket CLOB (dengan retry 2x)."""
+    last_exc: Optional[Exception] = None
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(
+                "https://polymarket.com/api/geoblock",
+                headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            return {
+                "checked": True,
+                "blocked": bool(data.get("blocked")),
+                "country": data.get("country") or "UNKNOWN",
+                "region": data.get("region") or "",
+                "ip_ok": not bool(data.get("blocked")),
+            }
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(1.0)
+    return {
+        "checked": False,
+        "blocked": False,
+        "country": "UNKNOWN",
+        "region": "",
+        "ip_ok": True,
+        "error": str(last_exc)[:120] if last_exc else "timeout",
+    }
 
 
 def load_wallet_credentials() -> Dict[str, Any]:
@@ -181,7 +187,20 @@ class LivePolymarketClient:
         self.portfolio_value: Optional[float] = None
         self.usdc_allowance: Optional[float] = None
         self.last_balance_sync_utc: Optional[str] = None
-        self._lock = threading.Lock()
+        self._consecutive_errors: int = 0
+        self._last_reconnect_ts: float = 0.0
+        self._lock = threading.RLock()
+
+    def _maybe_auto_reconnect_unlocked(self) -> None:
+        self._consecutive_errors += 1
+        now = time.time()
+        if self._consecutive_errors >= 3 and (now - self._last_reconnect_ts) >= 60.0:
+            self._last_reconnect_ts = now
+            self._consecutive_errors = 0
+            try:
+                self.connect()
+            except Exception:
+                pass
 
     def connect(self) -> Tuple[bool, str]:
         with self._lock:
@@ -226,6 +245,7 @@ class LivePolymarketClient:
                 self.client = client
                 self.connected = True
                 self.last_error = ""
+                self._consecutive_errors = 0
                 bal, _ = self._refresh_balance_unlocked()
                 bal_txt = f"${bal:.2f} pUSD" if bal is not None else "-"
                 return True, f"Terhubung ke Polymarket V2 (Funder {self.funder_masked}, Saldo {bal_txt})"
@@ -254,9 +274,11 @@ class LivePolymarketClient:
             except Exception:
                 pass
             self.last_balance_sync_utc = _utc_now_iso()
+            self._consecutive_errors = 0
             return bal, allow
         except Exception as exc:
             self.last_error = f"Gagal baca saldo pUSD: {str(exc)[:150]}"
+            self._maybe_auto_reconnect_unlocked()
         return self.usdc_balance, self.usdc_allowance
 
     def refresh_balance(self) -> Tuple[Optional[float], Optional[float]]:
@@ -510,6 +532,7 @@ class LivePolymarketClient:
                             "original_size": round(orig_sz, 4),
                             "size_matched": round(matched_sz, 4),
                             "remaining_usd": round(max(0.0, orig_sz - matched_sz) * px, 2),
+                            "created_ts": ct.timestamp() if hasattr(ct, "timestamp") else 0.0,
                             "created_at_wib": ct_wib,
                             "source": "CLOB_LIVE",
                         })
@@ -993,6 +1016,7 @@ class WeatherAutoTrader:
             "watchdog_sl_drop_cents": max(0.03, min(0.25, float(os.environ.get("BOT_WATCHDOG_SL_DROP", "0.06")))),
             "watchdog_sl_throttle_sec": max(60, min(900, int(os.environ.get("BOT_WATCHDOG_SL_THROTTLE_SEC", "180")))),
             "smart_gemini_trigger": os.environ.get("BOT_SMART_GEMINI_TRIGGER", "false").strip().lower() in ("1", "true", "yes", "on"),  # Default OFF (mode penuh seperti sekarang); ON = hemat ~90% API
+            "risk_profile": os.environ.get("BOT_RISK_PROFILE", "strict").strip().lower() if os.environ.get("BOT_RISK_PROFILE", "strict").strip().lower() in VALID_RISK_PROFILES else "strict",  # "strict" (default ~99%) | "aggressive" (>=96% +EV)
             "kill_switch": False,
         }
 
@@ -1079,10 +1103,18 @@ class WeatherAutoTrader:
                 entry["detail"] = clean_detail
             self.logs.insert(0, entry)
             self.logs = self.logs[:500]
-        # Simpan JSON Lines di disk lokal untuk diagnostik
+            logs_snap = list(self.logs)
+        # Simpan JSON Lines di disk lokal dengan rotasi otomatis > 2 MB agar RAM-disk /tmp Cloud Run tidak OOM saat 24/7
         try:
-            with open(self.audit_log_file, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            if os.path.exists(self.audit_log_file) and os.path.getsize(self.audit_log_file) > (2 * 1024 * 1024):
+                tmp_log = self.audit_log_file + ".rot"
+                with open(tmp_log, "w", encoding="utf-8") as f:
+                    for it in reversed(logs_snap):
+                        f.write(json.dumps(it, ensure_ascii=False) + "\n")
+                os.replace(tmp_log, self.audit_log_file)
+            else:
+                with open(self.audit_log_file, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(entry, ensure_ascii=False) + "\n")
         except Exception:
             pass
         # Cetak terstruktur ke stdout agar otomatis terindeks Google Cloud Logging
@@ -1105,8 +1137,18 @@ class WeatherAutoTrader:
         except Exception:
             print(f"[bot:{lvl.lower()}:{cat.lower()}] {msg}", flush=True)
 
-    def _save_state(self) -> None:
+    def _build_state_bytes(self) -> bytes:
+        now_ts = time.time()
         with self._lock:
+            # Bersihkan cooldown & anti-double-sell lama (> 24 jam) agar state & RAM tetap ramping 24/7
+            self.position_action_cooldowns = {
+                k: v for k, v in self.position_action_cooldowns.items()
+                if (now_ts - float(v or 0.0)) < 86400.0
+            }
+            self._recent_closed_sell_ts = {
+                k: v for k, v in self._recent_closed_sell_ts.items()
+                if (now_ts - float(v or 0.0)) < 86400.0
+            }
             payload = {
                 "state_version": 2,
                 "saved_at_utc": _utc_now_iso(),
@@ -1124,7 +1166,10 @@ class WeatherAutoTrader:
                 "log_seq": int(self._log_seq),
                 "logs": list(self.logs[:500]),
             }
-        raw_bytes = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        return json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+
+    def _save_state(self) -> None:
+        raw_bytes = self._build_state_bytes()
         try:
             tmp = self.state_file + ".tmp"
             with open(tmp, "wb") as f:
@@ -1134,6 +1179,19 @@ class WeatherAutoTrader:
             pass
         if self._gcs_store.enabled:
             self._gcs_store.upload_async(raw_bytes)
+
+    def flush_state_sync(self) -> None:
+        """Simpan state sinkron ke disk + GCS saat container menerima SIGTERM (0 kehilangan data)."""
+        raw_bytes = self._build_state_bytes()
+        try:
+            tmp = self.state_file + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(raw_bytes)
+            os.replace(tmp, self.state_file)
+        except Exception:
+            pass
+        if self._gcs_store.enabled:
+            self._gcs_store.upload_sync(raw_bytes)
 
     def _load_state(self) -> None:
         data: Optional[Dict[str, Any]] = None
@@ -1638,13 +1696,13 @@ class WeatherAutoTrader:
                 if (now_ts - last_sell_ts) < 90.0:
                     continue
 
-                # ================= JALUR A: INSTANT AUTO-TP (0 DETIK TUNGGU GEMINI) =================
+                # ================= JALUR A: INSTANT AUTO-TP (0 DETIK TUNGGU GEMINI · BYPASS COOLDOWN ADD) =================
+                # Cooldown 15m pasca-ADD tidak boleh menghalangi TP instan >= $0.988 (tetap dipagari anti-double-SELL 90d & cek open SELL CLOB)
                 min_tp_liq = min(2.0, round(cur_size * best_bid * 0.25, 2))
                 if (
                     best_bid >= tp_thresh
                     and best_bid > avg_px
                     and bid_depth_tp >= min_tp_liq
-                    and (now_ts - last_act_ts) >= cooldown
                 ):
                     est_realized = round((best_bid - avg_px) * cur_size, 2)
                     tp_act = {
@@ -1726,8 +1784,8 @@ class WeatherAutoTrader:
                 unit = str(cached_ev.get("unit") or "C")
                 target_date = str(cached_ev.get("target_date") or "")
                 utc_off = int(cached_ev.get("utc_offset_seconds") or 0)
-                lo = float(cached_br.get("lo") or -9999.0)
-                hi = float(cached_br.get("hi") or 9999.0)
+                lo = float(cached_br["lo"]) if cached_br.get("lo") is not None else -9999.0
+                hi = float(cached_br["hi"]) if cached_br.get("hi") is not None else 9999.0
 
                 # Tarik METAR TERBARU khusus 1 bandara ICAO ini (< 0.5 detik)
                 fresh_metar = wb.refresh_single_icao_metar_summary(
@@ -2152,12 +2210,14 @@ class WeatherAutoTrader:
             rec_usd = float(pick.get("recommended_buy_usd") or 0.0)
             win_prob = float(pick.get("win_probability_pct") or 0.0)
 
+            rp = wb.get_risk_profile(self.config.get("risk_profile", "strict"))
+            min_prob_req = float(rp["min_win_prob_pct"])
             if not token_id:
                 return False, "Token ID CLOB tidak tersedia untuk market ini.", None
             if max_limit <= 0.05 or max_limit > 0.985 or best_ask <= 0.05 or best_ask > 0.985:
                 return False, f"Harga tidak aman (best_ask ${best_ask:.3f}, max_limit ${max_limit:.3f}).", None
-            if win_prob < 98.5:
-                return False, f"Probabilitas {win_prob:.1f}% di bawah standar ketat 98.5%.", None
+            if win_prob < min_prob_req:
+                return False, f"Probabilitas {win_prob:.1f}% di bawah ambang {rp['label']} ({min_prob_req:.1f}%).", None
 
             # Cek Anti-Double-Buy
             if self._is_already_bought(order_key, token_id):
@@ -2202,7 +2262,7 @@ class WeatherAutoTrader:
                 raw_price = min(max_limit, 0.985, max(best_ask, vwap_price))
                 exec_price = round_to_tick(raw_price, tick_size)
 
-            shares = round(buy_usd / exec_price, 2)
+            shares = math.floor((buy_usd / exec_price) * 100.0) / 100.0
             if shares < min_order_size:
                 needed_usd = round(min_order_size * exec_price, 2)
                 if needed_usd <= min(avail_bal, rem_exp_usd, float(pick.get("alloc_cap_usd") or rec_usd)):
@@ -2264,7 +2324,7 @@ class WeatherAutoTrader:
             if is_filled_now:
                 order_rec["filled_at_wib"] = _wib_now_str()
                 self.trade_history.insert(0, order_rec)
-                self.trade_history = self.trade_history[:100]
+                self.trade_history = self.trade_history[:300]
             else:
                 self.open_orders.insert(0, order_rec)
 
@@ -2367,8 +2427,8 @@ class WeatherAutoTrader:
                 local_hr = float(ev.get("local_hour") or 0.0)
                 icao = str(ev.get("icao") or "-")
 
-                lo = float(b.get("lo") or -9999.0)
-                hi = float(b.get("hi") or 9999.0)
+                lo = float(b["lo"]) if b.get("lo") is not None else -9999.0
+                hi = float(b["hi"]) if b.get("hi") is not None else 9999.0
                 obs_max_r = ev.get("metar_obs_max_rounded")
                 obs_min_r = ev.get("metar_obs_min_rounded")
                 if pfx == "no":
@@ -2518,10 +2578,13 @@ class WeatherAutoTrader:
                     None,
                 )
 
-            # Cooldown anti-churning 15 menit untuk TP/ADD (STOP_LOSS darurat & klik manual LEWATI cooldown!)
+            # Cooldown anti-churning 15 menit untuk ADD & TP dini (STOP_LOSS darurat, TP instan >= $0.988, & klik manual LEWATI cooldown!)
             cooldown = int(self.config.get("position_cooldown_sec") or 900)
+            tp_bypass_thresh = float(self.config.get("watchdog_tp_bid_threshold") or 0.988)
+            raw_bid_or_tgt = max(float(act_obj.get("best_bid") or 0.0), float(act_obj.get("target_price") or 0.0))
+            is_instant_tp_bypass = (act == "TAKE_PROFIT" and raw_bid_or_tgt >= tp_bypass_thresh)
             last_act_ts = float(self.position_action_cooldowns.get(aid) or 0.0)
-            if source != "manual" and act != "STOP_LOSS" and (time.time() - last_act_ts) < cooldown:
+            if source != "manual" and act != "STOP_LOSS" and not is_instant_tp_bypass and (time.time() - last_act_ts) < cooldown:
                 rem = int(cooldown - (time.time() - last_act_ts))
                 return False, f"Cooldown anti-churning aktif untuk {title} ({rem}d tersisa).", None
 
@@ -2613,6 +2676,7 @@ class WeatherAutoTrader:
                 if is_filled:
                     rec["filled_at_wib"] = _wib_now_str()
                     self.trade_history.insert(0, rec)
+                    self.trade_history = self.trade_history[:300]
                 else:
                     self.open_orders.insert(0, rec)
                 now_exec = time.time()
@@ -2663,7 +2727,7 @@ class WeatherAutoTrader:
                     min(max_limit, max(0.05, best_ask - tick_sz)) if post_only else min(max_limit, 0.985, best_ask),
                     tick_sz,
                 )
-                shares = round(buy_usd / exec_px, 2)
+                shares = math.floor((buy_usd / exec_px) * 100.0) / 100.0
                 if shares < 5.0:
                     return False, f"Ukuran ADD {shares:.2f} shares < minimum Polymarket (5 shares).", None
                 actual_cost = round(shares * exec_px, 2)
@@ -2713,6 +2777,7 @@ class WeatherAutoTrader:
                 if is_filled:
                     rec["filled_at_wib"] = _wib_now_str()
                     self.trade_history.insert(0, rec)
+                    self.trade_history = self.trade_history[:300]
                 else:
                     self.open_orders.insert(0, rec)
                 self.position_action_cooldowns[aid] = time.time()
@@ -2755,8 +2820,15 @@ class WeatherAutoTrader:
 
             max_events = int(self.config.get("max_events") if self.config.get("max_events") is not None else 0)
             model = str(self.config.get("model") or "gemini-4-carbon")
+            risk_profile = str(self.config.get("risk_profile") or "strict").strip().lower()
+            if risk_profile not in VALID_RISK_PROFILES:
+                risk_profile = "strict"
 
-            dataset = wb.collect_weather_intelligence(max_events=max_events, budget_usd=eff_cap)
+            dataset = wb.collect_weather_intelligence(
+                max_events=max_events,
+                budget_usd=eff_cap,
+                risk_profile=risk_profile,
+            )
             portfolio_ctx = self.build_portfolio_context_for_gemini(dataset, force_audit=(trigger != "daemon_24x7"))
             gemini_enabled = bool(os.environ.get("GEMINI_API_KEY", "").strip())
             use_smart_trigger = bool(self.config.get("smart_gemini_trigger", False)) and (trigger == "daemon_24x7")
@@ -2766,6 +2838,7 @@ class WeatherAutoTrader:
                     model=model,
                     portfolio_context=portfolio_ctx,
                     smart_trigger=use_smart_trigger,
+                    risk_profile=risk_profile,
                 )
                 if gemini_enabled else None
             )
@@ -2791,16 +2864,18 @@ class WeatherAutoTrader:
                             "rejected_picks": rej_picks,
                             "rejected_position_actions": rej_pos,
                             "model_used": gemini_res.get("model_used"),
+                            "risk_profile": risk_profile,
                         },
                     )
                 if not gemini_res.get("skipped_gemini"):
                     self._log(
                         "DECISION",
-                        f"Audit Gemini ({gemini_res.get('model_used', model)}): {len(gemini_res.get('top_picks') or [])} peluang baru, "
+                        f"Audit Gemini ({gemini_res.get('model_used', model)} · {risk_profile.upper()}): {len(gemini_res.get('top_picks') or [])} peluang baru, "
                         f"{len(pos_acts)} keputusan posisi aktif ({sum(1 for a in pos_acts if a.get('action') != 'HOLD')} aksi TP/SL/ADD).",
                         category="GEMINI",
                         detail={
                             "model_used": gemini_res.get("model_used"),
+                            "risk_profile": risk_profile,
                             "mature_audited_count": gemini_res.get("mature_audited_count"),
                             "positions_audited_count": gemini_res.get("positions_audited_count"),
                             "summary_id": gemini_res.get("summary_id"),
@@ -2891,6 +2966,7 @@ class WeatherAutoTrader:
                 "events": [wb._strip_internal_event_fields(e) for e in dataset.get("events", [])],
                 "gemini_enabled": gemini_enabled,
                 "gemini_model": model,
+                "risk_profile": risk_profile,
                 "gemini_analysis": gemini_res,
                 "total_seconds": round(time.time() - t0, 2),
                 "from_cache": False,
@@ -2906,6 +2982,7 @@ class WeatherAutoTrader:
                 self.last_dataset_result = clean_result
                 self.last_scan_summary = {
                     "trigger": trigger,
+                    "risk_profile": risk_profile,
                     "events_analyzed": dataset.get("events_analyzed", 0),
                     "mature_events_count": dataset.get("mature_events_count", 0),
                     "high_prob_bets_count": dataset.get("high_prob_bets_count", 0),
@@ -2926,7 +3003,7 @@ class WeatherAutoTrader:
             ev_n = dataset.get("events_analyzed", 0)
             self._log(
                 "INFO",
-                f"Siklus #{self.tick_count} ({trigger}): {ev_n} kota dipindai (matang: {mat}, posisi diaudit: {len(pos_actions)}), "
+                f"Siklus #{self.tick_count} ({trigger} · {risk_profile.upper()}): {ev_n} kota dipindai (matang: {mat}, posisi diaudit: {len(pos_actions)}), "
                 f"lolos 8-Gate: {len(top_picks)}, eksekusi: {len(executed)} ({self.last_tick_duration_sec}s).",
                 category="SCAN",
                 detail=self.last_scan_summary,
@@ -3024,16 +3101,21 @@ class WeatherAutoTrader:
                 self.config["watchdog_sl_drop_cents"] = round(max(0.03, min(0.25, float(patch["watchdog_sl_drop_cents"]))), 4)
             if "smart_gemini_trigger" in patch:
                 self.config["smart_gemini_trigger"] = bool(patch["smart_gemini_trigger"])
+            if "risk_profile" in patch:
+                rp = str(patch["risk_profile"]).strip().lower()
+                if rp in VALID_RISK_PROFILES:
+                    self.config["risk_profile"] = rp
 
             self._save_state()
             ev_lbl = "SEMUA" if self.config["max_events"] == 0 else str(self.config["max_events"])
             tx_lbl = "∞" if int(self.config.get("max_daily_trades") or 0) <= 0 else str(self.config["max_daily_trades"])
             trig_lbl = "SMART_HEMAT" if self.config.get("smart_gemini_trigger") else "PENUH"
+            risk_lbl = str(self.config.get("risk_profile") or "strict").upper()
             eff_b = self._effective_bankroll(refresh_live=False)
             self._log(
                 "INFO",
                 f"Konfigurasi diperbarui: mode={self.config['mode'].upper()}, auto={self.config['auto_enabled']}, "
-                f"manage_pos={self.config['auto_manage_positions']}, compounding={self.config.get('auto_compounding', True)} "
+                f"risk={risk_lbl}, manage_pos={self.config['auto_manage_positions']}, compounding={self.config.get('auto_compounding', True)} "
                 f"(basis ${eff_b:.2f}), trigger={trig_lbl}, order={self.config['order_style']}, kota={ev_lbl}, max_tx={tx_lbl}, "
                 f"plafon=${self.config['capital_usd']:.0f}, max_exp={self.config['max_exposure_pct']:.0f}%.",
                 category="CONFIG",
@@ -3065,6 +3147,7 @@ class WeatherAutoTrader:
             target["canceled_at_wib"] = _wib_now_str()
             self.open_orders = [o for o in self.open_orders if str(o.get("order_id")) != str(order_id)]
             self.trade_history.insert(0, target)
+            self.trade_history = self.trade_history[:300]
             self._log("WARN", msg)
             self._save_state()
             return True, msg
@@ -3086,6 +3169,7 @@ class WeatherAutoTrader:
                 o["canceled_at_wib"] = _wib_now_str()
                 self.trade_history.insert(0, o)
                 canceled_cnt += 1
+            self.trade_history = self.trade_history[:300]
             self.open_orders = []
             msg = f"{reason}: {canceled_cnt} open order lokal dibatalkan{live_msg}."
             self._log("WARN", msg)
@@ -3133,7 +3217,7 @@ class WeatherAutoTrader:
                 if oid and oid not in seen_ids:
                     combined_open.append(dict(o))
                     seen_ids.add(oid)
-            bot_hist = list(self.trade_history[:100])
+            bot_hist = list(self.trade_history[:300])
 
         # Perkaya closed_positions dengan label sumber eksekusi bot (Auto TP / Auto SL / Manual / On-Chain)
         bot_sell_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}

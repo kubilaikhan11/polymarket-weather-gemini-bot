@@ -232,10 +232,105 @@ ALLOC_PCT_BY_LOCK = {
     "LATE_AFTERNOON_COOLING_LOCK": 0.15,
 }
 
+VALID_RISK_PROFILES = ("strict", "aggressive")
 
-def get_alloc_pct(lock_type: str) -> float:
-    """Alokasi maks (% dari total modal) sesuai tingkat kepastian sinyal."""
-    return ALLOC_PCT_BY_LOCK.get(lock_type, 0.25)
+RISK_PROFILES: Dict[str, Dict[str, Any]] = {
+    "strict": {
+        "name": "strict",
+        "label": "Ketat ~99% (Default)",
+        "min_win_prob_pct": 98.5,
+        "min_ev_edge_pct": 0.8,
+        "no_margin_c": 2.5,
+        "out_of_range_after_ss_c": 3.0,
+        "out_of_range_before_ss_c": 4.0,
+        "out_of_range_lowest_c": 3.0,
+        "yes_post_ss_drop_c": 2.0,
+        "yes_post_ss_detect_c": 2.2,
+        "yes_late_aft_drop_c": 2.5,
+        "yes_late_aft_hour": 14.5,
+        "yes_late_aft_before_ss_h": 2.5,
+        "yes_late_aft_trend_c": -0.5,
+        "yes_late_aft_spread_c": 1.5,
+        "yes_late_aft_min_ask": 0.88,
+        "lowest_min_hour": 18.0,
+        "lowest_max_hrs_rem": 6.0,
+        "lowest_above_c": 2.0,
+        "lowest_detect_above_c": 2.2,
+        "lowest_min_ask": 0.80,
+        "highest_min_ask": 0.85,
+        "max_model_spread_c": 2.2,
+        "detect_model_spread_c": 2.0,
+        "detect_oor_spread_c": 1.8,
+        "max_bid_ask_spread": 0.08,
+        "min_best_bid": 0.75,
+        "min_bid_depth_5c": 10.0,
+        "city_cap_high_pct": 0.50,
+        "city_cap_pre_pct": 0.25,
+        "alloc_by_lock": {
+            "MATHEMATICAL_LOCK": 0.40,
+            "MATHEMATICAL_LOCK_NO": 0.40,
+            "POST_SUNSET_LOCK": 0.25,
+            "LOWEST_EVENING_LOCK": 0.25,
+            "LATE_DAY_LOCK_YES": 0.25,
+            "LATE_DAY_LOCK_YES_LOWEST": 0.25,
+            "OUT_OF_RANGE_NO": 0.25,
+            "LATE_AFTERNOON_COOLING_LOCK": 0.15,
+        },
+    },
+    "aggressive": {
+        "name": "aggressive",
+        "label": "Agresif Terukur (≥96%, +EV)",
+        "min_win_prob_pct": 96.0,
+        "min_ev_edge_pct": 0.5,
+        "no_margin_c": 1.7,
+        "out_of_range_after_ss_c": 2.0,
+        "out_of_range_before_ss_c": 2.8,
+        "out_of_range_lowest_c": 2.0,
+        "yes_post_ss_drop_c": 1.5,
+        "yes_post_ss_detect_c": 1.6,
+        "yes_late_aft_drop_c": 1.8,
+        "yes_late_aft_hour": 13.5,
+        "yes_late_aft_before_ss_h": 3.5,
+        "yes_late_aft_trend_c": -0.2,
+        "yes_late_aft_spread_c": 2.0,
+        "yes_late_aft_min_ask": 0.80,
+        "lowest_min_hour": 16.0,
+        "lowest_max_hrs_rem": 8.0,
+        "lowest_above_c": 1.5,
+        "lowest_detect_above_c": 1.6,
+        "lowest_min_ask": 0.72,
+        "highest_min_ask": 0.75,
+        "max_model_spread_c": 2.8,
+        "detect_model_spread_c": 2.5,
+        "detect_oor_spread_c": 2.3,
+        "max_bid_ask_spread": 0.10,
+        "min_best_bid": 0.65,
+        "min_bid_depth_5c": 8.0,
+        "city_cap_high_pct": 0.55,
+        "city_cap_pre_pct": 0.30,
+        "alloc_by_lock": {
+            "MATHEMATICAL_LOCK": 0.45,
+            "MATHEMATICAL_LOCK_NO": 0.45,
+            "POST_SUNSET_LOCK": 0.30,
+            "LOWEST_EVENING_LOCK": 0.30,
+            "LATE_DAY_LOCK_YES": 0.30,
+            "LATE_DAY_LOCK_YES_LOWEST": 0.30,
+            "OUT_OF_RANGE_NO": 0.30,
+            "LATE_AFTERNOON_COOLING_LOCK": 0.20,
+        },
+    },
+}
+
+
+def get_risk_profile(profile_name: str = "strict") -> Dict[str, Any]:
+    key = str(profile_name or "strict").strip().lower()
+    return RISK_PROFILES.get(key, RISK_PROFILES["strict"])
+
+
+def get_alloc_pct(lock_type: str, risk_profile: str = "strict") -> float:
+    """Alokasi maks (% dari total modal) sesuai tingkat kepastian sinyal & profil risiko."""
+    prof = get_risk_profile(risk_profile)
+    return float((prof.get("alloc_by_lock") or ALLOC_PCT_BY_LOCK).get(lock_type, 0.25))
 
 
 def simulate_buy_100(
@@ -398,7 +493,18 @@ def fetch_weather_events_24h(max_events: int = 0) -> List[Dict[str, Any]]:
     now = dt.datetime.now(dt.timezone.utc)
     raw_evs = []
     for off in range(0, 800, 100):
-        ch = http_json(f"{GAMMA_API}/events?active=true&closed=false&tag_slug=weather&limit=100&offset={off}")
+        ch = None
+        for attempt in range(2):
+            try:
+                ch = http_json(f"{GAMMA_API}/events?active=true&closed=false&tag_slug=weather&limit=100&offset={off}", timeout=14)
+                break
+            except Exception as exc:
+                if attempt == 0:
+                    time.sleep(1.5)
+                else:
+                    print(f"[warn] Gagal tarik Gamma events offset={off}: {exc}", file=sys.stderr)
+        if not isinstance(ch, list):
+            break
         raw_evs.extend(ch)
         if len(ch) < 100:
             break
@@ -480,6 +586,10 @@ def fetch_open_meteo_batch(coords: Dict[str, Tuple[float, float]]) -> Dict[str, 
     keys = list(coords.keys())
     out: Dict[str, Dict[str, Any]] = {}
     now_ts = time.time()
+    # Bersihkan cache Open-Meteo basi (> 1 jam) agar RAM container 24/7 tetap konstan
+    for ck in list(_METEO_FALLBACK_CACHE.keys()):
+        if (now_ts - _METEO_FALLBACK_CACHE[ck][0]) > 3600.0:
+            _METEO_FALLBACK_CACHE.pop(ck, None)
     for i in range(0, len(keys), 12):
         ch = keys[i : i + 12]
         lats = ",".join(f"{coords[k][0]:.4f}" for k in ch)
@@ -525,18 +635,26 @@ def fetch_open_meteo_batch(coords: Dict[str, Tuple[float, float]]) -> Dict[str, 
 
 def fetch_clob_books(token_ids: List[str]) -> Dict[str, Dict[str, Any]]:
     unique = list(dict.fromkeys(token_ids))
+    if not unique:
+        return {}
     chunks = [unique[i : i + 30] for i in range(0, len(unique), 30)]
     out: Dict[str, Dict[str, Any]] = {}
 
     def _one(ch):
-        return http_json(f"{CLOB_API}/books", payload=[{"token_id": t} for t in ch], timeout=10)
+        for attempt in range(2):
+            try:
+                return http_json(f"{CLOB_API}/books", payload=[{"token_id": t} for t in ch], timeout=12)
+            except Exception:
+                if attempt == 0:
+                    time.sleep(0.8)
+        return []
 
     with ThreadPoolExecutor(max_workers=6) as ex:
         futs = [ex.submit(_one, c) for c in chunks]
         for f in as_completed(futs):
             try:
-                for b in f.result():
-                    if b.get("asset_id"):
+                for b in (f.result() or []):
+                    if isinstance(b, dict) and b.get("asset_id"):
                         out[b["asset_id"]] = b
             except Exception:
                 pass
@@ -547,7 +665,13 @@ def _wind_angle_diff(d1: float, d2: float) -> float:
     return abs(((d2 - d1 + 180.0) % 360.0) - 180.0)
 
 
-def collect_weather_intelligence(max_events: int = 0, budget_usd: float = 100.0) -> Dict[str, Any]:
+def collect_weather_intelligence(
+    max_events: int = 0,
+    budget_usd: float = 100.0,
+    risk_profile: str = "strict",
+) -> Dict[str, Any]:
+    rp = get_risk_profile(risk_profile)
+    rp_name = rp["name"]
     now_utc = dt.datetime.now(dt.timezone.utc)
     t0 = time.time()
     items = fetch_weather_events_24h(max_events=max_events)
@@ -869,11 +993,15 @@ def collect_weather_intelligence(max_events: int = 0, budget_usd: float = 100.0)
                 is_math = lock_type in ("MATHEMATICAL_LOCK", "MATHEMATICAL_LOCK_NO")
                 # Layer 3: Exit Liquidity & Bid-Ask Spread Guard (untuk non-Mathematical Lock)
                 if not is_math:
-                    if sim["bid_ask_spread"] > 0.08 or sim["best_bid"] < 0.75 or sim["bid_depth_5c_usd"] < 10.0:
+                    if (
+                        sim["bid_ask_spread"] > rp["max_bid_ask_spread"]
+                        or sim["best_bid"] < rp["min_best_bid"]
+                        or sim["bid_depth_5c_usd"] < rp["min_bid_depth_5c"]
+                    ):
                         return
 
-                # Layer 1 & 2: Alokasi % Total Modal (15% / 25% / 40%) dibatasi kedalaman `asks` CLOB
-                alloc_pct = get_alloc_pct(lock_type)
+                # Layer 1 & 2: Alokasi % Total Modal dibatasi kedalaman `asks` CLOB
+                alloc_pct = get_alloc_pct(lock_type, risk_profile=rp_name)
                 alloc_cap_usd = round(budget_usd * alloc_pct, 2)
                 raw_book_side = by if side == "BUY YES" else bn
                 sim_alloc = simulate_buy_100(
@@ -890,8 +1018,8 @@ def collect_weather_intelligence(max_events: int = 0, budget_usd: float = 100.0)
                     return
                 ev_usd, ev_pct = calc_expected_value(prob, sim_alloc["safe_buy_usd"], sim_alloc["safe_net_profit_usd"])
                 edge_vs_be = round(prob - sim_alloc["safe_breakeven_prob_pct"], 2)
-                # Gate EV positif & edge >= 0.8% di atas breakeven + taker fee
-                if ev_usd <= 0.0 or edge_vs_be < 0.8:
+                # Gate EV positif & edge >= min_ev_edge_pct di atas breakeven + taker fee
+                if ev_usd <= 0.0 or edge_vs_be < rp["min_ev_edge_pct"]:
                     return
                 actual_alloc_pct = round((sim_alloc["safe_buy_usd"] / budget_usd) * 100.0, 1) if budget_usd > 0 else 0.0
                 exec_tid = yes_tid if side == "BUY YES" else no_tid
@@ -938,7 +1066,7 @@ def collect_weather_intelligence(max_events: int = 0, budget_usd: float = 100.0)
                     "reason": reason_txt,
                 })
 
-            # --- STRICT 99% DETERMINISTIC METEOROLOGICAL LOCK-IN DETECTOR ---
+            # --- DETERMINISTIC METEOROLOGICAL LOCK-IN DETECTOR (STRICT / AGGRESSIVE) ---
             # Kasus A: MATHEMATICAL LOCK NO (HIGHEST) — obs_max_rounded sudah melampaui hi dengan guard pembulatan
             if kind == "highest" and obs_max_rounded is not None and obs_max_rounded > hi:
                 # Guard presisi: jika Fahrenheit dari integer °C tanpa T-group, butuh buffer >= 2°F agar tidak kena error ±0.9°F
@@ -967,14 +1095,11 @@ def collect_weather_intelligence(max_events: int = 0, budget_usd: float = 100.0)
                     )
 
             # Kasus B: LATE-DAY LOCK YES (HIGHEST)
-            # Berbasis data 7 hari Polymarket: 76% market Highest sudah >=$0.99 pada jam 20:00.
-            # Jendela 1 (Pasca-Sunset): margin turun >= 2.2°C, trend <= 0, spread <= 2.0°C, ask >= 0.85
-            # Jendela 2 (Sore 14:30-sunset, <= 2.5j sebelum sunset): ekstra ketat — margin turun >= 2.5°C, trend <= -0.5 (aktif mendingin), spread <= 1.5°C, ask >= 0.88
             in_highest_post_sunset = (is_after_sunset or hours_remaining <= 3.0)
             in_highest_late_afternoon = (
                 not in_highest_post_sunset
-                and local_hour >= 14.5
-                and (hours_since_sunset is not None and hours_since_sunset >= -2.5)
+                and local_hour >= rp["yes_late_aft_hour"]
+                and (hours_since_sunset is not None and hours_since_sunset >= -rp["yes_late_aft_before_ss_h"])
             )
             if (
                 kind == "highest"
@@ -992,21 +1117,21 @@ def collect_weather_intelligence(max_events: int = 0, budget_usd: float = 100.0)
                 near_upper_flip = (hi < 999 and obs_max_has_t and delta_to_c((hi + 0.5) - obs_max, unit) < 0.15)
                 ok_post = (
                     in_highest_post_sunset
-                    and margin_below_peak_c >= 2.2
-                    and model_spread_c <= 2.0
+                    and margin_below_peak_c >= rp["yes_post_ss_detect_c"]
+                    and model_spread_c <= rp["detect_model_spread_c"]
                     and (trend_3h is None or trend_3h <= 0.0)
-                    and sim_yes["best_ask"] >= 0.85
+                    and sim_yes["best_ask"] >= rp["highest_min_ask"]
                 )
                 ok_late_aft = (
                     in_highest_late_afternoon
-                    and margin_below_peak_c >= 2.5
-                    and model_spread_c <= 1.5
-                    and (trend_3h is not None and delta_to_c(trend_3h, unit) <= -0.5)
-                    and sim_yes["best_ask"] >= 0.88
+                    and margin_below_peak_c >= rp["yes_late_aft_drop_c"]
+                    and model_spread_c <= rp["yes_late_aft_spread_c"]
+                    and (trend_3h is not None and delta_to_c(trend_3h, unit) <= rp["yes_late_aft_trend_c"])
+                    and sim_yes["best_ask"] >= rp["yes_late_aft_min_ask"]
                 )
                 if (ok_post or ok_late_aft) and not near_upper_flip:
                     prob_b = 99.1 if (ok_post and margin_below_peak_c >= 3.0 and hours_remaining <= 3.5) else (
-                        98.8 if ok_post else 98.6
+                        98.8 if (ok_post and margin_below_peak_c >= 2.2) else (98.6 if margin_below_peak_c >= 2.5 else 97.2)
                     )
                     tag_b = "LOCK PASCA-SUNSET" if ok_post else "LOCK SORE MENDINGIN"
                     lock_b = "POST_SUNSET_LOCK" if ok_post else "LATE_AFTERNOON_COOLING_LOCK"
@@ -1034,15 +1159,15 @@ def collect_weather_intelligence(max_events: int = 0, budget_usd: float = 100.0)
                 and not metar_stale
                 and obs_max is not None
                 and fc_rem_max_worst is not None
-                and -0.5 <= hours_remaining <= 10.0
-                and local_hour >= 14.0
-                and model_spread_c <= 1.8
-                and sim_no["best_ask"] >= 0.85
+                and -0.5 <= hours_remaining <= 10.5
+                and local_hour >= (13.0 if rp_name == "aggressive" else 14.0)
+                and model_spread_c <= rp["detect_oor_spread_c"]
+                and sim_no["best_ask"] >= rp["highest_min_ask"]
             ):
                 worst_ceiling = max(obs_max, fc_rem_max_worst)
                 gap_c = delta_to_c(lo - worst_ceiling, unit)
-                if (is_after_sunset and gap_c >= 3.0) or (not is_after_sunset and gap_c >= 4.0):
-                    prob_c = 99.3 if (is_after_sunset and gap_c >= 4.0) else 98.8
+                if (is_after_sunset and gap_c >= rp["out_of_range_after_ss_c"]) or (not is_after_sunset and gap_c >= rp["out_of_range_before_ss_c"]):
+                    prob_c = 99.3 if (is_after_sunset and gap_c >= 4.0) else (98.8 if gap_c >= 3.0 else 97.4)
                     _maybe_append_bet(
                         side="BUY NO",
                         lock_type="OUT_OF_RANGE_NO",
@@ -1088,15 +1213,15 @@ def collect_weather_intelligence(max_events: int = 0, budget_usd: float = 100.0)
                 and not metar_stale
                 and obs_min is not None
                 and fc_rem_min_worst is not None
-                and -0.5 <= hours_remaining <= 6.5
-                and local_hour >= 17.5
-                and model_spread_c <= 1.8
-                and sim_no["best_ask"] >= 0.80
+                and -0.5 <= hours_remaining <= (rp["lowest_max_hrs_rem"] + 0.5)
+                and local_hour >= (rp["lowest_min_hour"] - 0.5)
+                and model_spread_c <= rp["detect_oor_spread_c"]
+                and sim_no["best_ask"] >= rp["lowest_min_ask"]
             ):
                 worst_floor = min(obs_min, fc_rem_min_worst)
                 gap_c = delta_to_c(worst_floor - hi, unit)
-                if gap_c >= 3.0:
-                    prob_e = 99.2 if gap_c >= 4.0 else 98.7
+                if gap_c >= rp["out_of_range_lowest_c"]:
+                    prob_e = 99.2 if gap_c >= 4.0 else (98.7 if gap_c >= 3.0 else 97.2)
                     _maybe_append_bet(
                         side="BUY NO",
                         lock_type="OUT_OF_RANGE_NO",
@@ -1111,8 +1236,7 @@ def collect_weather_intelligence(max_events: int = 0, budget_usd: float = 100.0)
                         fc_ref=fc_rem_min_worst,
                     )
 
-            # Kasus F: LATE-DAY LOCK YES (LOWEST) — Jendela Emas 18:00-23:59 lokal (data 7 hari: 80-90% masih < 98¢!)
-            # Suhu minimum subuh sudah tercatat, malam masih hangat jauh di atas minimum subuh & tidak ada cold front.
+            # Kasus F: LATE-DAY LOCK YES (LOWEST)
             if (
                 kind == "lowest"
                 and target_date == local_today_str
@@ -1120,18 +1244,20 @@ def collect_weather_intelligence(max_events: int = 0, budget_usd: float = 100.0)
                 and len(day_temps) >= 6
                 and obs_min_rounded is not None
                 and lo <= obs_min_rounded <= hi
-                and -0.5 <= hours_remaining <= 6.0
-                and local_hour >= 18.0
+                and -0.5 <= hours_remaining <= rp["lowest_max_hrs_rem"]
+                and local_hour >= rp["lowest_min_hour"]
                 and latest_temp is not None
                 and fc_rem_min_worst is not None
-                and model_spread_c <= 2.0
+                and model_spread_c <= rp["detect_model_spread_c"]
                 and pressure_change_rem >= -4.0
-                and sim_yes["best_ask"] >= 0.80
+                and sim_yes["best_ask"] >= rp["lowest_min_ask"]
             ):
                 margin_above_trough_c = delta_to_c(min(latest_temp, fc_rem_min_worst) - obs_min, unit)
                 near_lower_flip = (lo > -999 and obs_min_has_t and delta_to_c(obs_min - (lo - 0.5), unit) < 0.15)
-                if margin_above_trough_c >= 2.2 and not near_lower_flip:
-                    prob_f = 99.2 if (margin_above_trough_c >= 3.0 and hours_remaining <= 3.5) else 98.7
+                if margin_above_trough_c >= rp["lowest_detect_above_c"] and not near_lower_flip:
+                    prob_f = 99.2 if (margin_above_trough_c >= 3.0 and hours_remaining <= 3.5) else (
+                        98.7 if margin_above_trough_c >= 2.2 else 97.2
+                    )
                     _maybe_append_bet(
                         side="BUY YES",
                         lock_type="LATE_DAY_LOCK_YES_LOWEST",
@@ -1148,7 +1274,7 @@ def collect_weather_intelligence(max_events: int = 0, budget_usd: float = 100.0)
                         fc_ref=fc_rem_min_worst,
                     )
 
-        # Klasifikasi Jendela Matang berbasis riset empiris 7 hari Polymarket
+        # Klasifikasi Jendela Matang berbasis profil risiko aktif
         has_math_lock_ev = any(
             b["slug"] == ev.get("slug") and b["lock_type"] == "MATHEMATICAL_LOCK_NO"
             for b in high_prob_bets
@@ -1157,9 +1283,9 @@ def collect_weather_intelligence(max_events: int = 0, budget_usd: float = 100.0)
             is_time_mature = (
                 target_date == local_today_str
                 and (
-                    local_hour >= 14.0
-                    or (hours_since_sunset is not None and hours_since_sunset >= -2.0)
-                    or hours_remaining <= 10.0
+                    local_hour >= (13.0 if rp_name == "aggressive" else 14.0)
+                    or (hours_since_sunset is not None and hours_since_sunset >= (-3.5 if rp_name == "aggressive" else -2.0))
+                    or hours_remaining <= (11.0 if rp_name == "aggressive" else 10.0)
                 )
             )
             win_lbl = "LOCK_MATEMATIS" if has_math_lock_ev else (
@@ -1170,7 +1296,7 @@ def collect_weather_intelligence(max_events: int = 0, budget_usd: float = 100.0)
         else:
             is_time_mature = (
                 target_date == local_today_str
-                and (local_hour >= 18.0 or hours_remaining <= 6.0)
+                and (local_hour >= rp["lowest_min_hour"] or hours_remaining <= rp["lowest_max_hrs_rem"])
             )
             win_lbl = "LOCK_MATEMATIS" if has_math_lock_ev else (
                 "JENDELA_LOWEST_MALAM" if is_time_mature else "BELUM_MATANG"
@@ -1243,6 +1369,7 @@ def collect_weather_intelligence(max_events: int = 0, budget_usd: float = 100.0)
         "scanned_at_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "scan_seconds": round(time.time() - t0, 2),
         "budget_usd": budget_usd,
+        "risk_profile": rp_name,
         "events_analyzed": len(enriched_events),
         "mature_events_count": mature_count,
         "high_prob_bets_count": len(high_prob_bets),
@@ -1254,15 +1381,19 @@ def collect_weather_intelligence(max_events: int = 0, budget_usd: float = 100.0)
 def validate_and_filter_gemini_picks(
     parsed: Dict[str, Any],
     dataset: Dict[str, Any],
-    min_win_prob_pct: float = 98.5,
+    min_win_prob_pct: Optional[float] = None,
+    risk_profile: str = "strict",
 ) -> Dict[str, Any]:
     """
-    7-Gate Deterministic Safety Firewall setelah Gemini menjawab:
+    8-Gate Deterministic Safety Firewall setelah Gemini menjawab:
     - Menolak halusinasi bracket/angka atau klaim overconfident LLM.
     - Menimpa SEMUA metrik keuangan (VWAP, Limit Max, Safe Buy USD, Profit, EV) langsung dari orderbook CLOB nyata.
-    - Menerapkan jendela matang empiris (Highest >=14:30 / Lowest >=18:00 lokal, atau Lock Matematis 24j),
-      margin multi-model ECMWF/GFS, konsensus pasar, kesegaran METAR, dan +EV.
+    - Mendukung 2 profil risiko: `strict` (default ~99%) dan `aggressive` (terukur >=96% +EV).
     """
+    rp = get_risk_profile(risk_profile or dataset.get("risk_profile") or "strict")
+    rp_name = rp["name"]
+    min_prob = float(min_win_prob_pct) if min_win_prob_pct is not None else float(rp["min_win_prob_pct"])
+
     ev_by_title = {(e.get("event_title") or "").strip().lower(): e for e in dataset.get("events", [])}
     ev_by_url = {(e.get("url") or "").strip().lower(): e for e in dataset.get("events", [])}
     ev_by_icao_kind: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -1371,9 +1502,9 @@ def validate_and_filter_gemini_picks(
             )
         )
 
-        # Layer 1 & 2: Hitung jatah % Total Modal (15% / 25% / 40%) lalu re-walk orderbook CLOB persis untuk jatah tsb!
+        # Layer 1 & 2: Hitung jatah % Total Modal sesuai profil risiko lalu re-walk orderbook CLOB persis untuk jatah tsb!
         total_bankroll = float(dataset.get("budget_usd") or 100.0)
-        alloc_pct = get_alloc_pct(lock_tag)
+        alloc_pct = get_alloc_pct(lock_tag, risk_profile=rp_name)
         alloc_cap_usd = round(total_bankroll * alloc_pct, 2)
 
         raw_safe_lvls = bracket_obj.get(f"_{pfx}_safe_levels")
@@ -1401,9 +1532,9 @@ def validate_and_filter_gemini_picks(
 
         reasons_fail: List[str] = []
 
-        # Gate 1: Ambang probabilitas ketat (>= 98.5%)
-        if ai_prob < min_win_prob_pct:
-            reasons_fail.append(f"Probabilitas {ai_prob:.1f}% < ambang ketat {min_win_prob_pct:.1f}%")
+        # Gate 1: Ambang probabilitas sesuai profil risiko
+        if ai_prob < min_prob:
+            reasons_fail.append(f"Probabilitas {ai_prob:.1f}% < ambang {rp['label']} ({min_prob:.1f}%)")
 
         # Gate 2: Likuiditas aman & profit minimum sesuai alokasi % modal
         min_buy = 5.0 if total_bankroll >= 40.0 else 2.0
@@ -1413,80 +1544,88 @@ def validate_and_filter_gemini_picks(
 
         # Gate 3: Expected Value positif & margin edge vs breakeven + taker fee
         ev_usd, ev_pct = calc_expected_value(ai_prob, safe_buy_usd, safe_profit)
-        if ev_usd <= 0.0 or (ai_prob - safe_be_pct) < 0.8:
+        if ev_usd <= 0.0 or (ai_prob - safe_be_pct) < rp["min_ev_edge_pct"]:
             reasons_fail.append(f"EV tidak positif (${ev_usd:+.2f}, prob {ai_prob:.1f}% vs breakeven+fee {safe_be_pct:.1f}%)")
 
         # Gate 4: Data METAR harus segar (kecuali lock matematis yang sudah tercatat)
         if not is_math_lock and metar_stale:
             reasons_fail.append(f"Data METAR basi ({ev.get('metar_age_min')} menit > 90 menit)")
 
-        # Gate 5: Anti-overconfidence vs konsensus pasar (Lowest malam boleh >= $0.80, Highest >= $0.85)
-        min_mkt_ask = 0.80 if (kind == "lowest" and loc_hr >= 18.0) else 0.85
+        # Gate 5: Anti-overconfidence vs konsensus pasar
+        min_mkt_ask = rp["lowest_min_ask"] if (kind == "lowest" and loc_hr >= rp["lowest_min_hour"]) else rp["highest_min_ask"]
         if not is_math_lock and best_ask < min_mkt_ask:
             reasons_fail.append(f"Kontradiksi pasar: harga CLOB ${best_ask:.3f} (< {int(min_mkt_ask*100)}%) tanpa bukti lock matematis METAR")
 
-        # Gate 6: Jendela matang & proteksi exact bracket BUY YES (berbasis riset 7 hari)
+        # Gate 6: Jendela matang & proteksi exact bracket BUY YES
         if kind == "highest" and side == "YES" and hi < 999:
             in_post_ss = (after_sunset or hrs_rem <= 3.0)
-            in_late_aft = (not in_post_ss and loc_hr >= 14.5 and hrs_since_ss is not None and hrs_since_ss >= -2.5)
+            in_late_aft = (
+                not in_post_ss
+                and loc_hr >= rp["yes_late_aft_hour"]
+                and hrs_since_ss is not None
+                and hrs_since_ss >= -rp["yes_late_aft_before_ss_h"]
+            )
             if not (in_post_ss or in_late_aft):
                 reasons_fail.append(f"Belum masuk jendela matang Highest (lokal {ev.get('local_now')}, sunset {ev.get('sunset_local')}) — exact bracket '{bracket_obj['label']}' masih bisa terlampaui")
             if fc_rem_max_w is not None and fc_rem_max_w >= hi + 0.3:
                 reasons_fail.append(f"Prakiraan worst-case ECMWF/GFS ({fc_rem_max_w}°{unit}) berpotensi melampaui batas atas {hi:g}°{unit}")
             if obs_max is not None and ev.get("latest_temp") is not None and fc_rem_max_w is not None:
                 drop_c = delta_to_c(obs_max - max(float(ev["latest_temp"]), float(fc_rem_max_w)), unit)
-                req_drop = 2.0 if in_post_ss else 2.5
+                req_drop = rp["yes_post_ss_drop_c"] if in_post_ss else rp["yes_late_aft_drop_c"]
                 if drop_c < req_drop:
                     reasons_fail.append(f"Suhu belum turun cukup jauh dari puncak (margin {drop_c:.1f}°C < {req_drop:.1f}°C)")
             if in_late_aft:
-                if trend_3h is None or delta_to_c(float(trend_3h), unit) > -0.5:
-                    reasons_fail.append("Pra-sunset wajib tren 3 jam aktif mendingin (<= -0.5°C)")
-                if spread_c > 1.5:
-                    reasons_fail.append(f"Pra-sunset wajib spread 3 model <= 1.5°C (aktual {spread_c:.1f}°C)")
-                if best_ask < 0.88:
-                    reasons_fail.append(f"Pra-sunset wajib konsensus pasar >= $0.88 (aktual ${best_ask:.3f})")
+                if trend_3h is None or delta_to_c(float(trend_3h), unit) > rp["yes_late_aft_trend_c"]:
+                    reasons_fail.append(f"Pra-sunset wajib tren 3 jam aktif mendingin (<= {rp['yes_late_aft_trend_c']:.1f}°C)")
+                if spread_c > rp["yes_late_aft_spread_c"]:
+                    reasons_fail.append(f"Pra-sunset wajib spread 3 model <= {rp['yes_late_aft_spread_c']:.1f}°C (aktual {spread_c:.1f}°C)")
+                if best_ask < rp["yes_late_aft_min_ask"]:
+                    reasons_fail.append(f"Pra-sunset wajib konsensus pasar >= ${rp['yes_late_aft_min_ask']:.2f} (aktual ${best_ask:.3f})")
 
         if kind == "lowest" and side == "YES" and lo > -999:
-            if loc_hr < 18.0 and hrs_rem > 6.0:
-                reasons_fail.append(f"Belum masuk jendela matang Lowest malam (>= 18:00 lokal; sekarang {ev.get('local_now')})")
+            if loc_hr < rp["lowest_min_hour"] and hrs_rem > rp["lowest_max_hrs_rem"]:
+                reasons_fail.append(f"Belum masuk jendela matang Lowest malam (>= {int(rp['lowest_min_hour']):02d}:00 lokal; sekarang {ev.get('local_now')})")
             if fc_rem_min_w is not None and fc_rem_min_w <= lo - 0.3:
                 reasons_fail.append(f"Prakiraan terdingin 3 model ({fc_rem_min_w}°{unit}) berpotensi menembus bawah {lo:g}°{unit}")
             if obs_min is not None and ev.get("latest_temp") is not None and fc_rem_min_w is not None:
                 above_c = delta_to_c(min(float(ev["latest_temp"]), float(fc_rem_min_w)) - obs_min, unit)
-                if above_c < 2.0:
-                    reasons_fail.append(f"Suhu malam terlalu dekat minimum subuh (margin {above_c:.1f}°C < 2.0°C)")
+                if above_c < rp["lowest_above_c"]:
+                    reasons_fail.append(f"Suhu malam terlalu dekat minimum subuh (margin {above_c:.1f}°C < {rp['lowest_above_c']:.1f}°C)")
 
         # Gate 7: Multi-model ECMWF/GFS spread & margin jarak aman (untuk non-mathematical lock)
         if not is_math_lock:
-            if spread_c > 2.2:
-                reasons_fail.append(f"Model ECMWF vs GFS berbeda tajam ({spread_c:.1f}°C > 2.2°C)")
+            if spread_c > rp["max_model_spread_c"]:
+                reasons_fail.append(f"Model ECMWF vs GFS berbeda tajam ({spread_c:.1f}°C > {rp['max_model_spread_c']:.1f}°C)")
+            req_no_m = rp["no_margin_c"]
             if kind == "highest" and side == "NO" and fc_rem_max_w is not None:
                 models_vals = list((ev.get("fc_rem_models") or {}).values())
                 fc_rem_min_of_max = min(models_vals) if models_vals else fc_rem_max_w
-                gap_above_c = delta_to_c(lo - max(obs_max or -999, fc_rem_max_w), unit)
-                gap_below_c = delta_to_c(fc_rem_min_of_max - hi, unit)
-                if gap_above_c < 2.5 and gap_below_c < 2.5:
+                obs_max_safe = float(obs_max) if obs_max is not None else -999.0
+                gap_above_c = delta_to_c(lo - max(obs_max_safe, float(fc_rem_max_w)), unit)
+                gap_below_c = delta_to_c(float(fc_rem_min_of_max) - hi, unit)
+                if gap_above_c < req_no_m and gap_below_c < req_no_m:
                     reasons_fail.append(
-                        f"Margin ke prakiraan multi-model terlalu sempit (jarak atas {gap_above_c:.1f}°C, bawah {gap_below_c:.1f}°C; butuh >= 2.5°C)"
+                        f"Margin ke prakiraan multi-model terlalu sempit (jarak atas {gap_above_c:.1f}°C, bawah {gap_below_c:.1f}°C; butuh >= {req_no_m:.1f}°C)"
                     )
             if kind == "lowest" and side == "NO" and fc_rem_min_w is not None:
                 models_vals = list((ev.get("fc_rem_models") or {}).values())
                 fc_rem_max_of_min = max(models_vals) if models_vals else fc_rem_min_w
-                gap_below_c = delta_to_c(min(obs_min if obs_min is not None else 999, fc_rem_min_w) - hi, unit)
-                gap_above_c = delta_to_c(lo - fc_rem_max_of_min, unit)
-                if gap_below_c < 2.5 and gap_above_c < 2.5:
+                obs_min_safe = float(obs_min) if obs_min is not None else 999.0
+                gap_below_c = delta_to_c(min(obs_min_safe, float(fc_rem_min_w)) - hi, unit)
+                gap_above_c = delta_to_c(lo - float(fc_rem_max_of_min), unit)
+                if gap_below_c < req_no_m and gap_above_c < req_no_m:
                     reasons_fail.append(
-                        f"Margin lowest ke prakiraan multi-model terlalu sempit (< 2.5°C)"
+                        f"Margin lowest ke prakiraan multi-model terlalu sempit (< {req_no_m:.1f}°C)"
                     )
 
         # Gate 8: Exit Liquidity & Bid-Ask Spread Guard (anti fake-ask / buku kosong untuk non-Math Lock)
         if not is_math_lock:
-            if bid_ask_spread > 0.08:
-                reasons_fail.append(f"Spread terlalu lebar (${bid_ask_spread:.3f} > $0.080; bid ${best_bid:.3f} vs ask ${best_ask:.3f}) — risiko fake-ask/tidak likuid")
-            elif best_bid < 0.75:
-                reasons_fail.append(f"Best Bid terlalu rendah (${best_bid:.3f} < $0.75) — tidak didukung konsensus sisi jual")
-            if bid_depth_5c < 10.0:
-                reasons_fail.append(f"Likuiditas keluar (Bid 5¢) terlalu tipis (${bid_depth_5c:.1f} < $10) — sulit cut-loss jika cuaca berubah")
+            if bid_ask_spread > rp["max_bid_ask_spread"]:
+                reasons_fail.append(f"Spread terlalu lebar (${bid_ask_spread:.3f} > ${rp['max_bid_ask_spread']:.3f}; bid ${best_bid:.3f} vs ask ${best_ask:.3f}) — risiko fake-ask/tidak likuid")
+            elif best_bid < rp["min_best_bid"]:
+                reasons_fail.append(f"Best Bid terlalu rendah (${best_bid:.3f} < ${rp['min_best_bid']:.2f}) — tidak didukung konsensus sisi jual")
+            if bid_depth_5c < rp["min_bid_depth_5c"]:
+                reasons_fail.append(f"Likuiditas keluar (Bid 5¢) terlalu tipis (${bid_depth_5c:.1f} < ${rp['min_bid_depth_5c']:.0f}) — sulit cut-loss jika cuaca berubah")
 
         if reasons_fail:
             rejected.append({
@@ -1526,6 +1665,7 @@ def validate_and_filter_gemini_picks(
             "min_order_size": exec_min_order_size,
             "order_key": f"{ev_slug}|{ev_target_date}|{bracket_obj['label']}|{action_norm}",
             "lock_verified": lock_tag,
+            "risk_profile": rp_name,
             "win_probability_pct": round(ai_prob, 1),
             "best_ask": round(best_ask, 4),
             "vwap_price": round(safe_vwap, 4),
@@ -1545,22 +1685,23 @@ def validate_and_filter_gemini_picks(
             "ev_usd": ev_usd,
             "ev_pct": ev_pct,
             "model_spread_c": spread_c,
-            "risk_level": "Sangat Rendah" if (is_math_lock or ai_prob >= 99.0) else "Rendah",
+            "risk_level": "Sangat Rendah" if (is_math_lock or ai_prob >= 99.0) else ("Rendah" if ai_prob >= 98.0 else "Menengah-Rendah"),
             "reasoning_id": raw_p.get("reasoning_id") or "",
             "caution_id": raw_p.get("caution_id") or (
-                f"Alokasi {actual_alloc_pct:.1f}% dari modal ${total_bankroll:.0f} (maks {int(alloc_pct*100)}%). "
+                f"Alokasi {actual_alloc_pct:.1f}% dari modal ${total_bankroll:.0f} (maks {int(alloc_pct*100)}%, profil {rp['label']}). "
                 f"Limit Order <= ${safe_limit:.3f}, spread ${bid_ask_spread:.3f}, bid depth ${bid_depth_5c:.0f}."
             ),
         })
 
     parsed["top_picks"] = verified
     parsed["rejected_picks"] = rejected
-    parsed["guard_min_prob_pct"] = min_win_prob_pct
+    parsed["guard_min_prob_pct"] = min_prob
+    parsed["risk_profile"] = rp_name
     if not verified and rejected:
         parsed["summary_id"] = (
-            f"8-Gate Firewall Akurasi 99% aktif: {len(rejected)} kandidat awal ditolak otomatis karena belum memenuhi "
-            f"syarat ketat (margin ECMWF/GFS >= 2,5°C, jendela matang, spread <= 8¢ & bid depth >= $10, atau +EV). "
-            f"Saran saat ini: TAHAN MODAL (0 transaksi) sampai muncul lock-in valid."
+            f"8-Gate Firewall ({rp['label']}) aktif: {len(rejected)} kandidat awal ditolak otomatis karena belum memenuhi "
+            f"syarat (margin >= {rp['no_margin_c']:.1f}°C, prob >= {min_prob:.1f}%, jendela matang, spread <= ${rp['max_bid_ask_spread']:.2f}, atau +EV). "
+            f"Saran saat ini: TAHAN MODAL (0 transaksi) sampai muncul peluang valid."
         )
     return parsed
 
@@ -1609,16 +1750,20 @@ def validate_position_actions(
     parsed: Dict[str, Any],
     portfolio_context: Optional[Dict[str, Any]],
     dataset: Dict[str, Any],
-    min_win_prob_pct: float = 98.5,
+    min_win_prob_pct: Optional[float] = None,
+    risk_profile: str = "strict",
 ) -> Dict[str, Any]:
     """
     Deterministic Risk Firewall untuk keputusan Manajer Posisi Gemini (HOLD / TAKE_PROFIT / STOP_LOSS / ADD_POSITION):
       - TAKE_PROFIT : wajib profit (best_bid > avg_price) DAN (best_bid >= $0.985 ATAU profit_captured_pct >= 75%).
       - STOP_LOSS   : wajib sedang rugi (best_bid < avg_price), bukan Math Lock menang, dan best_bid >= $0.03.
-      - ADD_POSITION: anti-martingale (wajib win_prob >= 98.5%, lolos spread/bid/EV, tidak ada ancaman cuaca),
-                      dibatasi Cap Kumulatif Per-Kota maks 50% (Math Lock / Pasca-Sunset / Malam) atau 25% (Pra-Sunset).
+      - ADD_POSITION: anti-martingale (wajib win_prob >= ambang profil, lolos spread/bid/EV, tidak ada ancaman cuaca),
+                      dibatasi Cap Kumulatif Per-Kota sesuai profil risiko (Strict 50%/25%, Agresif 55%/30%).
       - HOLD        : default aman.
     """
+    rp = get_risk_profile(risk_profile or dataset.get("risk_profile") or "strict")
+    min_prob = float(min_win_prob_pct) if min_win_prob_pct is not None else float(rp["min_win_prob_pct"])
+
     pos_list = (portfolio_context or {}).get("active_positions") or []
     pos_by_aid = {str(p.get("asset_id") or ""): p for p in pos_list if p.get("asset_id")}
     pos_by_title = {(p.get("title") or "").strip().lower(): p for p in pos_list}
@@ -1754,25 +1899,25 @@ def validate_position_actions(
             continue
 
         if act == "ADD_POSITION":
-            if ai_prob < min_win_prob_pct:
-                reasons_fail.append(f"ADD ditolak (Anti-Martingale): probabilitas {ai_prob:.1f}% < {min_win_prob_pct:.1f}%")
+            if ai_prob < min_prob:
+                reasons_fail.append(f"ADD ditolak (Anti-Martingale): probabilitas {ai_prob:.1f}% < {min_prob:.1f}%")
             if best_ask <= 0.05 or best_ask > 0.985:
                 reasons_fail.append(f"ADD ditolak: best_ask ${best_ask:.3f} di luar rentang aman ($0.05–$0.985)")
             if not is_math_won:
-                if spread > 0.08:
-                    reasons_fail.append(f"ADD ditolak: spread terlalu lebar (${spread:.3f} > $0.08)")
-                if best_bid < 0.75:
-                    reasons_fail.append(f"ADD ditolak: best_bid ${best_bid:.3f} < $0.75 (kurang konsensus pasar)")
-                if bid_depth_5c < 10.0:
-                    reasons_fail.append(f"ADD ditolak: bid depth keluar 5¢ terlalu tipis (${bid_depth_5c:.1f} < $10)")
-            # Cek EV positif sederhana di atas breakeven ask + margin 0.8%
+                if spread > rp["max_bid_ask_spread"]:
+                    reasons_fail.append(f"ADD ditolak: spread terlalu lebar (${spread:.3f} > ${rp['max_bid_ask_spread']:.2f})")
+                if best_bid < rp["min_best_bid"]:
+                    reasons_fail.append(f"ADD ditolak: best_bid ${best_bid:.3f} < ${rp['min_best_bid']:.2f} (kurang konsensus pasar)")
+                if bid_depth_5c < rp["min_bid_depth_5c"]:
+                    reasons_fail.append(f"ADD ditolak: bid depth keluar 5¢ terlalu tipis (${bid_depth_5c:.1f} < ${rp['min_bid_depth_5c']:.0f})")
+            # Cek EV positif sederhana di atas breakeven ask + margin profil
             be_pct = best_ask * 100.0
-            if (ai_prob - be_pct) < 0.8:
+            if (ai_prob - be_pct) < rp["min_ev_edge_pct"]:
                 reasons_fail.append(f"ADD ditolak: edge EV terlalu tipis (prob {ai_prob:.1f}% vs ask {be_pct:.1f}%)")
 
-            # Cap Kumulatif Per-Kota (Opsi 1B: maks 50% untuk Math Lock / Pasca-Sunset / Malam; 25% pra-sunset)
-            is_high_conf_window = is_math_won or is_after_ss or (kind == "lowest" and local_hr >= 18.0)
-            max_cap_pct = 0.50 if is_high_conf_window else 0.25
+            # Cap Kumulatif Per-Kota sesuai profil risiko
+            is_high_conf_window = is_math_won or is_after_ss or (kind == "lowest" and local_hr >= rp["lowest_min_hour"])
+            max_cap_pct = rp["city_cap_high_pct"] if is_high_conf_window else rp["city_cap_pre_pct"]
             max_cap_usd = round(total_bankroll * max_cap_pct, 2)
             rem_cap_usd = round(max(0.0, max_cap_usd - cur_cost), 2)
             try:
@@ -1795,7 +1940,7 @@ def validate_position_actions(
                 "max_event_cap_pct": round(max_cap_pct * 100.0, 0),
                 "max_event_cap_usd": max_cap_usd,
                 "post_add_total_usd": round(cur_cost + safe_add_usd, 2),
-                "shares_to_add": round(safe_add_usd / best_ask, 2),
+                "shares_to_add": math.floor((safe_add_usd / best_ask) * 100.0) / 100.0,
             })
 
     parsed["position_actions"] = verified_actions
@@ -1808,18 +1953,22 @@ def call_gemini_analyzer(
     model: str = "gemini-4-carbon",
     portfolio_context: Optional[Dict[str, Any]] = None,
     smart_trigger: bool = False,
+    risk_profile: str = "strict",
 ) -> Optional[Dict[str, Any]]:
     """
     Focused Veto Auditor + Portfolio Manager (TP / SL / ADD / HOLD) & Cost Saver:
-    - Mode Default (`smart_trigger=False`): mengirim seluruh kota yang berada di Jendela Matang
-      (Highest >=14:00 lokal, Lowest >=18:00 lokal, atau Lock Matematis 24j) DAN memiliki bracket likuid.
+    - Mendukung 2 profil risiko: `strict` (default ~99%) dan `aggressive` (terukur >=96% +EV).
+    - Mode Default (`smart_trigger=False`): mengirim seluruh kota yang berada di Jendela Matang.
     - Mode Smart Pre-Trigger (`smart_trigger=True`, hemat ~90% kuota API): HANYA memanggil Gemini jika
-      detektor deterministik menemukan kandidat potensial (`high_prob_bets > 0`) ATAU posisi aktif
-      memerlukan audit (pergerakan signifikan / jadwal periodik).
+      detektor deterministik menemukan kandidat potensial (`high_prob_bets > 0`) ATAU posisi aktif perlu diaudit.
     """
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         return None
+
+    rp = get_risk_profile(risk_profile or dataset.get("risk_profile") or "strict")
+    rp_name = rp["name"]
+    min_prob = float(rp["min_win_prob_pct"])
 
     high_prob_bets = dataset.get("high_prob_bets") or []
     bet_slugs = {b.get("slug") for b in high_prob_bets}
@@ -1835,10 +1984,11 @@ def call_gemini_analyzer(
             "model_used": f"{model} (Smart Pre-Trigger — Skip $0)",
             "skipped_gemini": True,
             "smart_trigger_skipped": True,
+            "risk_profile": rp_name,
             "mature_audited_count": 0,
             "positions_audited_count": 0,
             "summary_id": (
-                f"Smart Pre-Trigger Aktif (Hemat API): {len(mature_candidates)} kota matang dipantau, namun 0 kandidat lolos "
+                f"Smart Pre-Trigger Aktif (Hemat API · {rp['label']}): {len(mature_candidates)} kota matang dipantau, namun 0 kandidat lolos "
                 f"pra-saring deterministik 8-Gate & posisi aktif dalam kondisi tenang (Watchdog 30d tetap berjaga). "
                 f"Panggilan Gemini dilewati ($0 token) — saran saat ini: TAHAN MODAL."
             ),
@@ -1846,25 +1996,26 @@ def call_gemini_analyzer(
             "rejected_picks": [],
             "position_actions": [],
             "rejected_position_actions": [],
-            "guard_min_prob_pct": 98.5,
+            "guard_min_prob_pct": min_prob,
         }
 
     if not mature_candidates and not high_prob_bets and not should_audit_positions:
         return {
             "model_used": f"{model} (Hemat Kuota — Skip)",
             "skipped_gemini": True,
+            "risk_profile": rp_name,
             "mature_audited_count": 0,
             "positions_audited_count": 0,
             "summary_id": (
-                "Hemat Kuota API Aktif: Saat ini 0 kota berada di jendela matang (Highest ≥14:00 lokal / Lowest ≥18:00 lokal) "
-                "dengan likuiditas ≥ $5 dan belum ada perubahan signifikan pada posisi aktif. "
-                "Panggilan Gemini 4 Carbon dilewati otomatis — saran saat ini: TAHAN MODAL."
+                f"Hemat Kuota API Aktif ({rp['label']}): Saat ini 0 kota berada di jendela matang "
+                f"dengan likuiditas ≥ $5 dan belum ada perubahan signifikan pada posisi aktif. "
+                f"Panggilan Gemini dilewati otomatis — saran saat ini: TAHAN MODAL."
             ),
             "top_picks": [],
             "rejected_picks": [],
             "position_actions": [],
             "rejected_position_actions": [],
-            "guard_min_prob_pct": 98.5,
+            "guard_min_prob_pct": min_prob,
         }
 
     # Di mode Smart Pre-Trigger, kirim hanya kota kandidat high_prob_bets (pangkas token input drastis!)
@@ -1876,6 +2027,7 @@ def call_gemini_analyzer(
     compact_payload: Dict[str, Any] = {
         "scanned_at_utc": dataset["scanned_at_utc"],
         "total_bankroll_usd": dataset["budget_usd"],
+        "risk_profile": rp_name,
         "pre_detected_high_prob": high_prob_bets[:25],
         "mature_candidates_only": [_slim_event_for_gemini(e) for e in events_for_gemini[:25]],
     }
@@ -1886,16 +2038,29 @@ def call_gemini_analyzer(
             "open_orders": (portfolio_context.get("open_orders") or [])[:15],
         }
 
+    alloc_math = int(round(rp["alloc_by_lock"]["MATHEMATICAL_LOCK"] * 100))
+    alloc_post = int(round(rp["alloc_by_lock"]["POST_SUNSET_LOCK"] * 100))
+    alloc_pre = int(round(rp["alloc_by_lock"]["LATE_AFTERNOON_COOLING_LOCK"] * 100))
+    cap_hi_pct = int(round(rp["city_cap_high_pct"] * 100))
+    cap_pre_pct = int(round(rp["city_cap_pre_pct"] * 100))
+    mode_desc = (
+        "MODE AGRESIF TERUKUR: cari lebih banyak peluang ber-EV positif dengan probabilitas >= 96.0%, margin >= 1.7°C, "
+        "dan likuiditas sehat (JANGAN tetap berjudi / hindari margin < 1.5°C atau +EV negatif!)."
+        if rp_name == "aggressive"
+        else "MODE KETAT AKURASI ~99% (DEFAULT): hanya pilih peluang sangat aman >= 98.5% dengan margin >= 2.5°C dan +EV kuat."
+    )
+
     prompt = (
         "Kamu adalah Chief Quantitative Trader, Portfolio Manager & Meteorological Veto Auditor untuk Polymarket Weather Markets.\n"
+        f"PROFIL RISIKO AKTIF: {rp['label']} — {mode_desc}\n"
         "MISI UTAMA: PELESTARIAN MODAL & PERTUMBUHAN KONSISTEN. `total_bankroll_usd` adalah TOTAL MODAL KESELURUHAN.\n"
         "Kamu punya DUA tugas:\n"
-        "  (A) Evaluasi `mature_candidates_only` untuk PELUANG BARU (`top_picks`). Jika tidak ada yang >= 98.5% +EV & likuiditas 2 arah sehat, WAJIB `\"top_picks\": []`.\n"
+        f"  (A) Evaluasi `mature_candidates_only` untuk PELUANG BARU (`top_picks`). Jika tidak ada yang >= {min_prob:.1f}% +EV & likuiditas 2 arah sehat, WAJIB `\"top_picks\": []`.\n"
         "  (B) Jika ada `portfolio_live.active_positions`, bertindaklah seperti TRADER MANUSIA profesional untuk memutuskan aksi tiap posisi aktif (`position_actions`):\n"
         "      - `HOLD` (DEFAULT! Jangan churning/over-trading karena fluktuasi 1-2¢ jika cuaca masih aman).\n"
         "      - `TAKE_PROFIT`: HANYA jika posisi sudah profit DAN (`best_bid >= 0.985` ATAU `profit_captured_pct >= 75%`) agar modal cepat berputar ke kota lain.\n"
         "      - `STOP_LOSS`: HANYA jika ada ANCAMAN METEOROLOGI NYATA (METAR terbaru atau 3 model ECMWF/GFS berbalik mengancam bracket!) dan posisi sedang rugi (`best_bid < avg_price`). JANGAN pernah SL posisi yang sudah Lock Matematis menang!\n"
-        "      - `ADD_POSITION`: Boleh tambah posisi (scale-in / double buy) HANYA jika keyakinan meteorologi >= 98.5% (mis. baru masuk pasca-sunset/malam/Lock Matematis atau harga dip sementara cuaca tetap kokoh), BUKAN martingale saat cuaca memburuk! Total kumulatif per 1 kota maks 50% total modal (pasca-sunset/malam/Math Lock) atau 25% (pra-sunset).\n\n"
+        f"      - `ADD_POSITION`: Boleh tambah posisi (scale-in / double buy) HANYA jika keyakinan meteorologi >= {min_prob:.1f}% (mis. baru masuk pasca-sunset/malam/Lock Matematis atau harga dip sementara cuaca tetap kokoh), BUKAN martingale saat cuaca memburuk! Total kumulatif per 1 kota maks {cap_hi_pct}% total modal (pasca-sunset/malam/Math Lock) atau {cap_pre_pct}% (pra-sunset).\n\n"
         "ATURAN RESOLUSI, LIKUIDITAS 2 ARAH, POSITION SIZING & VETO METEOROLOGI WAJIB:\n"
         "1. Resolusi resmi: routine METAR `aviationweather.gov` (SPECI diabaikan), grup T+8 digit (0.1°C) mengalahkan body TT/DD, "
         "pembulatan half-up (16.5->17, -8.5->-8), resolve saat METAR pertama hari berikutnya terbit.\n"
@@ -1905,16 +2070,17 @@ def call_gemini_analyzer(
         "     atau ada perubahan arah angin tajam (`wind_dir_rem_shift_deg >= 60°` / angin darat-foehn) yang bisa memicu lonjakan suhu sore!\n"
         "   - VETO `LOWEST` malam jika `pressure_change_rem_hpa <= -3.5 hPa` atau langit mendadak cerah (`cloud_rem_min_pct <= 15%`) + angin tenang "
         "     yang memicu pendinginan radiatif / cold front sebelum 23:59 lokal!\n"
-        "3. JENDELA MATANG BERBASIS DATA 7 HARI:\n"
-        "   - `HIGHEST` exact/bounded BUY YES: Pasca-sunset butuh turun >= 2.2°C dari puncak; pra-sunset (14:30-sunset) HANYA boleh jika sudah turun >= 2.5°C, "
-        "     tren 3 jam <= -0.5°C, spread 3 model <= 1.5°C, pasar >= $0.88, dan TIDAK ada risiko awan bubar/wind shift.\n"
-        "   - `LOWEST` BUY YES: Fokus jendela emas malam 18:00-23:59 lokal (sisa <= 6j), suhu malam & worst-case terdingin 3 model >= 2.2°C di atas minimum subuh, pasar >= $0.80.\n"
+        "3. JENDELA MATANG SESUAI PROFIL AKTIF:\n"
+        f"   - `HIGHEST` exact/bounded BUY YES: Pasca-sunset butuh turun >= {rp['yes_post_ss_drop_c']:.1f}°C; pra-sunset (>={rp['yes_late_aft_hour']:.1f} lokal) butuh turun >= {rp['yes_late_aft_drop_c']:.1f}°C, "
+        f"tren 3j <= {rp['yes_late_aft_trend_c']:.1f}°C, spread <= {rp['yes_late_aft_spread_c']:.1f}°C, pasar >= ${rp['yes_late_aft_min_ask']:.2f}.\n"
+        f"   - `LOWEST` BUY YES: Jendela >= {int(rp['lowest_min_hour']):02d}:00 lokal, margin di atas minimum subuh >= {rp['lowest_above_c']:.1f}°C, pasar >= ${rp['lowest_min_ask']:.2f}.\n"
+        f"   - `BUY NO` non-Math-Lock: wajib jarak margin ke prakiraan multi-model >= {rp['no_margin_c']:.1f}°C.\n"
         "   - LOCK MATEMATIS 99.5%+ (24 jam): `metar_obs_max_rounded > hi` (highest BUY NO) atau `metar_obs_min_rounded < lo` (lowest BUY NO).\n"
-        "4. MULTI-MODEL CONSENSUS (ECMWF + GFS + best_match): VETO jika `model_spread_c > 2.2°C`, atau jika ada bias model 2-3°C terhadap observasi METAR aktual!\n"
-        "5. LIKUIDITAS 2 ARAH & ANTI FAKE-ASK (WAJIB untuk non-Lock Matematis): VETO jika `spread > $0.08`, `best_bid < $0.75`, atau `bid_depth_5c_usd < $10`!\n"
+        f"4. MULTI-MODEL CONSENSUS (ECMWF + GFS + best_match): VETO jika `model_spread_c > {rp['max_model_spread_c']:.1f}°C`, atau jika ada bias model 2-3°C terhadap observasi METAR aktual!\n"
+        f"5. LIKUIDITAS 2 ARAH & ANTI FAKE-ASK (WAJIB non-Lock Matematis): VETO jika `spread > ${rp['max_bid_ask_spread']:.2f}`, `best_bid < ${rp['min_best_bid']:.2f}`, atau `bid_depth_5c_usd < ${rp['min_bid_depth_5c']:.0f}`!\n"
         "6. SMART POSITION SIZING (% dari `total_bankroll_usd`, dibatasi likuiditas CLOB `safe_liq_usd`):\n"
-        "   - Beli pertama: Lock Matematis maks 40%; Pasca-Sunset / Lowest Malam maks 25%; Pra-Sunset maks 15%.\n"
-        "   - Tambah posisi (`ADD_POSITION`): total kumulatif 1 kota maks 50% (Math Lock / Pasca-Sunset / Malam) atau 25% (Pra-Sunset).\n\n"
+        f"   - Beli pertama: Lock Matematis maks {alloc_math}%; Pasca-Sunset / Lowest Malam maks {alloc_post}%; Pra-Sunset maks {alloc_pre}%.\n"
+        f"   - Tambah posisi (`ADD_POSITION`): total kumulatif 1 kota maks {cap_hi_pct}% (Math Lock / Pasca-Sunset / Malam) atau {cap_pre_pct}% (Pra-Sunset).\n\n"
         "Jawab HANYA dalam JSON ketat:\n"
         "{\n"
         '  "summary_id": "ringkasan audit peluang baru & manajemen posisi aktif (sebutkan red-flag awan/angin/tekanan/spread/PnL jika ada, 2-3 kalimat)",\n'
@@ -1979,10 +2145,11 @@ def call_gemini_analyzer(
             parsed["model_used"] = m_name
             parsed["skipped_gemini"] = False
             parsed["smart_trigger_used"] = bool(smart_trigger)
+            parsed["risk_profile"] = rp_name
             parsed["mature_audited_count"] = len(events_for_gemini[:25])
             parsed["positions_audited_count"] = len(active_positions[:15])
-            parsed = validate_and_filter_gemini_picks(parsed, dataset, min_win_prob_pct=98.5)
-            parsed = validate_position_actions(parsed, portfolio_context, dataset, min_win_prob_pct=98.5)
+            parsed = validate_and_filter_gemini_picks(parsed, dataset, risk_profile=rp_name)
+            parsed = validate_position_actions(parsed, portfolio_context, dataset, risk_profile=rp_name)
             return parsed
         except urllib.error.HTTPError as exc:
             err_body = ""

@@ -21,6 +21,7 @@ import http.server
 import json
 import os
 import secrets
+import signal
 import threading
 import time
 import urllib.parse
@@ -66,8 +67,9 @@ def _sync_daemon_scan_to_cache(result: Dict[str, Any]) -> None:
     cap = round(float(result.get("budget_usd") or 100.0), 2)
     evs = int(result.get("events_analyzed") or 35)
     model = str(result.get("gemini_model") or "gemini-4-carbon")
+    rp = str(result.get("risk_profile") or TRADER.config.get("risk_profile") or "strict")
     with CACHE_LOCK:
-        CACHE["key"] = (cap, evs, model)
+        CACHE["key"] = (cap, evs, model, rp)
         CACHE["updated_at"] = time.time()
         CACHE["data"] = result
 
@@ -235,8 +237,17 @@ def get_latest_cached_analysis() -> Optional[Dict[str, Any]]:
     return None
 
 
-def run_live_analysis(capital: float, max_events: int, model: str, force: bool = False) -> Dict[str, Any]:
-    cache_key = (round(capital, 2), max_events, model)
+def run_live_analysis(
+    capital: float,
+    max_events: int,
+    model: str,
+    force: bool = False,
+    risk_profile: Optional[str] = None,
+) -> Dict[str, Any]:
+    rp = str(risk_profile or TRADER.config.get("risk_profile") or "strict").strip().lower()
+    if rp not in pat.VALID_RISK_PROFILES:
+        rp = "strict"
+    cache_key = (round(capital, 2), max_events, model, rp)
     if not force:
         latest = get_latest_cached_analysis()
         if latest is not None:
@@ -250,11 +261,20 @@ def run_live_analysis(capital: float, max_events: int, model: str, force: bool =
                 return latest
 
         t0 = time.time()
-        dataset = wb.collect_weather_intelligence(max_events=max_events, budget_usd=capital)
+        dataset = wb.collect_weather_intelligence(
+            max_events=max_events,
+            budget_usd=capital,
+            risk_profile=rp,
+        )
         portfolio_ctx = TRADER.build_portfolio_context_for_gemini(dataset, force_audit=True)
         gemini_enabled = bool(os.environ.get("GEMINI_API_KEY", "").strip())
         gemini_res = (
-            wb.call_gemini_analyzer(dataset, model=model, portfolio_context=portfolio_ctx)
+            wb.call_gemini_analyzer(
+                dataset,
+                model=model,
+                portfolio_context=portfolio_ctx,
+                risk_profile=rp,
+            )
             if gemini_enabled else None
         )
 
@@ -263,6 +283,7 @@ def run_live_analysis(capital: float, max_events: int, model: str, force: bool =
             "events": [wb._strip_internal_event_fields(e) for e in dataset.get("events", [])],
             "gemini_enabled": gemini_enabled,
             "gemini_model": model,
+            "risk_profile": rp,
             "gemini_analysis": gemini_res,
             "total_seconds": round(time.time() - t0, 2),
             "from_cache": False,
@@ -284,22 +305,23 @@ def run_live_analysis(capital: float, max_events: int, model: str, force: bool =
                     "ERROR",
                     f"[Scan Manual] Gemini API error: {gemini_res.get('error')}",
                     category="GEMINI",
-                    detail={"model": model, "error": gemini_res.get("error")},
+                    detail={"model": model, "risk_profile": rp, "error": gemini_res.get("error")},
                 )
             elif rej_list:
                 TRADER._log(
                     "FIREWALL",
-                    f"[Scan Manual] 8-Gate Firewall memblokir {len(rej_list)} kandidat.",
+                    f"[Scan Manual · {rp.upper()}] 8-Gate Firewall memblokir {len(rej_list)} kandidat.",
                     category="FIREWALL",
-                    detail={"rejected_picks": rej_list},
+                    detail={"rejected_picks": rej_list, "risk_profile": rp},
                 )
             TRADER._log(
                 "INFO",
-                f"[Scan Manual] {dataset.get('events_analyzed', 0)} kota dipindai (matang: {dataset.get('mature_events_count', 0)}), "
+                f"[Scan Manual · {rp.upper()}] {dataset.get('events_analyzed', 0)} kota dipindai (matang: {dataset.get('mature_events_count', 0)}), "
                 f"lolos 8-Gate: {top_n} ({result['total_seconds']}s).",
                 category="SCAN",
                 detail={
                     "trigger": "manual_scan_btn",
+                    "risk_profile": rp,
                     "max_events": max_events,
                     "events_analyzed": dataset.get("events_analyzed", 0),
                     "mature_events_count": dataset.get("mature_events_count", 0),
@@ -501,8 +523,15 @@ class WeatherWebHandler(http.server.BaseHTTPRequestHandler):
                 model = qs.get("model", [os.environ.get("GEMINI_MODEL", "gemini-4-carbon")])[0]
                 if model not in ALLOWED_MODELS:
                     model = "gemini-4-carbon"
+                risk_profile = qs.get("risk_profile", [str(TRADER.config.get("risk_profile") or "strict")])[0]
                 force = qs.get("force", ["0"])[0] == "1"
-                data = run_live_analysis(capital=capital, max_events=max_events, model=model, force=force)
+                data = run_live_analysis(
+                    capital=capital,
+                    max_events=max_events,
+                    model=model,
+                    force=force,
+                    risk_profile=risk_profile,
+                )
                 self._send_json(200, data)
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})
@@ -613,12 +642,22 @@ class WeatherWebHandler(http.server.BaseHTTPRequestHandler):
             self._redirect("/", code=303)
             return
 
-        # Cek rate-limit brute-force per IP
+        # Cek rate-limit brute-force per IP (sekalian pangkas entri kadaluarsa agar RAM 24/7 stabil)
         ip = self._client_ip()
         now = time.time()
         with LOGIN_LOCK:
+            if len(LOGIN_FAILS) > 200:
+                stale_ips = [
+                    k for k, ts_list in LOGIN_FAILS.items()
+                    if not any((now - t) < LOGIN_WINDOW_SEC for t in ts_list)
+                ]
+                for k in stale_ips:
+                    LOGIN_FAILS.pop(k, None)
             recent_fails = [t for t in LOGIN_FAILS.get(ip, []) if (now - t) < LOGIN_WINDOW_SEC]
-            LOGIN_FAILS[ip] = recent_fails
+            if recent_fails:
+                LOGIN_FAILS[ip] = recent_fails
+            else:
+                LOGIN_FAILS.pop(ip, None)
             if len(recent_fails) >= MAX_LOGIN_FAILS:
                 self._send_html(429, _render_login_html("Terlalu banyak percobaan gagal. Coba lagi dalam 5 menit."))
                 return
@@ -679,15 +718,47 @@ def main() -> None:
         TRADER.start_daemon()
     port = int(os.environ.get("PORT", "8080"))
     server = http.server.ThreadingHTTPServer(("0.0.0.0", port), WeatherWebHandler)
+    server.daemon_threads = True
+
+    _shutdown_called = threading.Event()
+
+    def _graceful_shutdown(signum: int, _frame: Any) -> None:
+        if _shutdown_called.is_set():
+            return
+        _shutdown_called.set()
+        print(f"[shutdown] Menerima sinyal {signum}, menghentikan daemon & menyinkronkan state ke GCS...", flush=True)
+        try:
+            TRADER.stop_daemon()
+            TRADER.flush_state_sync()
+        except Exception as exc:
+            print(f"[shutdown] Gagal flush state: {exc}", flush=True)
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    try:
+        signal.signal(signal.SIGTERM, _graceful_shutdown)
+        signal.signal(signal.SIGINT, _graceful_shutdown)
+    except Exception:
+        pass
+
     has_key = "AKTIF" if os.environ.get("GEMINI_API_KEY", "").strip() else "BELUM DISET"
     auth_state = "AKTIF (Private Login)" if AUTH_ENABLED else "NONAKTIF (Dev Lokal)"
     w_state = "TERHUBUNG" if TRADER.live_client.connected else "PAPER ONLY"
+    rp_state = str(TRADER.config.get("risk_profile") or "strict").upper()
     print(
         f"Polymarket Weather 24/7 Auto-Trader + WebApp aktif di http://0.0.0.0:{port} | "
-        f"GEMINI_API_KEY: {has_key} | AUTH: {auth_state} | WALLET: {w_state}",
+        f"GEMINI_API_KEY: {has_key} | AUTH: {auth_state} | WALLET: {w_state} | RISK: {rp_state}",
         flush=True,
     )
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        if not _shutdown_called.is_set():
+            try:
+                TRADER.stop_daemon()
+                TRADER.flush_state_sync()
+            except Exception:
+                pass
+        server.server_close()
 
 
 if __name__ == "__main__":
