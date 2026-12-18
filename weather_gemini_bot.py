@@ -557,8 +557,53 @@ def calc_expected_value(win_prob_pct: float, safe_spent: float, safe_profit: flo
     return round(ev_usd, 2), round(ev_pct, 2)
 
 
-def fetch_weather_events_24h(max_events: int = 0) -> List[Dict[str, Any]]:
+def _is_event_already_settled_untradable(ev: Dict[str, Any], open_mkts: List[Dict[str, Any]]) -> bool:
+    """
+    Filter cepat di tahap Gamma: return True jika market cuaca ini sudah 100% tamat/terkunci
+    (sudah ada bracket pemenang dengan YES >= $0.985 / $1 DAN tidak ada satu pun bracket lain
+    yang bisa dibeli NO secara Taker <= $0.985 maupun Maker Sniper bervolume nyata).
+    """
+    if not open_mkts:
+        return True
+    ev_vol = float(ev.get("volume24hr") or ev.get("volume") or 0.0)
+    has_locked_yes_winner = False
+    other_no_buyable = False
+    for m in open_mkts:
+        ops = parse_json_list(m.get("outcomePrices"))
+        yes_p = float(ops[0]) if len(ops) >= 1 else 0.0
+        no_p = float(ops[1]) if len(ops) >= 2 else (1.0 - yes_p)
+        yes_bid = float(m.get("bestBid") or 0.0)
+        yes_ask = float(m.get("bestAsk") or 0.0)
+        brk_vol = float(m.get("volume24hr") or m.get("volumeNum") or m.get("volume") or 0.0)
+
+        is_winner_locked = (
+            yes_bid >= 0.985
+            or (yes_bid == 0.0 and yes_p >= 0.995 and (yes_ask == 0.0 or yes_ask >= 0.99))
+        )
+        if is_winner_locked:
+            has_locked_yes_winner = True
+            continue
+
+        # Pada CLOB binary: NO best_ask = 1 - YES best_bid; NO best_bid = 1 - YES best_ask
+        can_buy_no_taker = (yes_bid >= 0.015) or (yes_bid == 0.0 and 0.05 <= no_p <= 0.985)
+        can_buy_no_sniper = (
+            ev_vol >= 3000.0
+            and brk_vol >= 300.0
+            and (0.045 <= yes_ask <= 0.50)
+        )
+        if can_buy_no_taker or can_buy_no_sniper:
+            other_no_buyable = True
+
+    return has_locked_yes_winner and not other_no_buyable
+
+
+def fetch_weather_events_24h(
+    max_events: int = 0,
+    keep_slugs: Optional[set] = None,
+    stats_out: Optional[Dict[str, int]] = None,
+) -> List[Dict[str, Any]]:
     now = dt.datetime.now(dt.timezone.utc)
+    keep_norm = {str(s).strip().lower() for s in (keep_slugs or ()) if str(s).strip()}
     raw_evs = []
     for off in range(0, 800, 100):
         ch = None
@@ -578,6 +623,7 @@ def fetch_weather_events_24h(max_events: int = 0) -> List[Dict[str, Any]]:
             break
 
     filtered = []
+    settled_skipped = 0
     for e in raw_evs:
         ed = e.get("endDate")
         if not ed:
@@ -596,6 +642,12 @@ def fetch_weather_events_24h(max_events: int = 0) -> List[Dict[str, Any]]:
         icao, target_date, kind, unit = extract_icao_and_date(e)
         if not icao or not target_date:
             continue
+        ev_slug_l = str(e.get("slug") or "").strip().lower()
+        ev_title_l = str(e.get("title") or "").strip().lower()
+        is_kept_pos = (ev_slug_l in keep_norm) or (ev_title_l in keep_norm)
+        if not is_kept_pos and _is_event_already_settled_untradable(e, open_mkts):
+            settled_skipped += 1
+            continue
         filtered.append({
             "event": e,
             "open_markets": open_mkts,
@@ -605,7 +657,11 @@ def fetch_weather_events_24h(max_events: int = 0) -> List[Dict[str, Any]]:
             "unit": unit,
             "hrs_end": hrs_end,
             "volume_24h": float(e.get("volume24hr") or 0.0),
+            "is_kept_position": is_kept_pos,
         })
+
+    if isinstance(stats_out, dict):
+        stats_out["settled_skipped_gamma"] = settled_skipped
 
     # Prioritaskan event yang segera cair (hari ini / <= 12 jam) dulu agar peluang lock-in 99% selalu di atas
     filtered.sort(key=lambda x: (0 if x["hrs_end"] <= 12.0 else 1, x["hrs_end"], -x["volume_24h"]))
@@ -737,12 +793,15 @@ def collect_weather_intelligence(
     max_events: int = 0,
     budget_usd: float = 100.0,
     risk_profile: str = "strict",
+    keep_event_slugs: Optional[set] = None,
 ) -> Dict[str, Any]:
     rp = get_risk_profile(risk_profile)
     rp_name = rp["name"]
     now_utc = dt.datetime.now(dt.timezone.utc)
     t0 = time.time()
-    items = fetch_weather_events_24h(max_events=max_events)
+    fetch_stats: Dict[str, int] = {}
+    items = fetch_weather_events_24h(max_events=max_events, keep_slugs=keep_event_slugs, stats_out=fetch_stats)
+    settled_skipped_clob = 0
     icaos = [x["icao"] for x in items]
     metar_map = fetch_metar_batch(icaos)
 
@@ -1514,6 +1573,34 @@ def collect_weather_intelligence(
             )
         is_mature_window = bool(has_math_lock_ev or is_time_mature)
 
+        # Double-check tahap CLOB live: jika sudah ada pemenang YES >= $0.985 dan tidak ada bracket lain yang bisa dibeli NO, lewati!
+        if not x.get("is_kept_position") and brackets_summary:
+            ev_v_live = float(x.get("volume_24h") or 0.0)
+            has_clob_yes_lock = any(
+                float(b.get("yes_best_bid") or 0.0) >= 0.985
+                or (float(b.get("yes_ask") or 0.0) >= 0.995 and float(b.get("yes_best_bid") or 0.0) >= 0.98)
+                for b in brackets_summary
+            )
+            if has_clob_yes_lock:
+                has_other_no = False
+                for b in brackets_summary:
+                    if float(b.get("yes_best_bid") or 0.0) >= 0.985:
+                        continue
+                    no_taker_ok = (0.05 <= float(b.get("no_ask") or 0.0) <= 0.985 and float(b.get("no_safe_buy_usd") or 0.0) >= 5.0)
+                    no_sniper_ok = (
+                        ev_v_live >= 3000.0
+                        and float(b.get("volume_24h") or 0.0) >= 300.0
+                        and 0.50 <= float(b.get("no_best_bid") or 0.0) <= 0.955
+                        and float(b.get("no_ask") or 0.0) > float(b.get("no_best_bid") or 0.0) + 0.015
+                        and float(b.get("no_bid_depth_5c_usd") or 0.0) >= 8.0
+                    )
+                    if no_taker_ok or no_sniper_ok:
+                        has_other_no = True
+                        break
+                if not has_other_no:
+                    settled_skipped_clob += 1
+                    continue
+
         enriched_events.append({
             "event_title": ev.get("title"),
             "slug": ev.get("slug"),
@@ -1580,6 +1667,7 @@ def collect_weather_intelligence(
     )
 
     mature_count = sum(1 for e in enriched_events if e.get("is_mature_window"))
+    total_settled_skipped = int(fetch_stats.get("settled_skipped_gamma") or 0) + settled_skipped_clob
     return {
         "scanned_at_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "scan_seconds": round(time.time() - t0, 2),
@@ -1587,6 +1675,7 @@ def collect_weather_intelligence(
         "risk_profile": rp_name,
         "events_analyzed": len(enriched_events),
         "mature_events_count": mature_count,
+        "settled_skipped_count": total_settled_skipped,
         "high_prob_bets_count": len(high_prob_bets),
         "high_prob_bets": high_prob_bets[:25],
         "events": enriched_events,

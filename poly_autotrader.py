@@ -3198,10 +3198,24 @@ class WeatherAutoTrader:
             if risk_profile not in VALID_RISK_PROFILES:
                 risk_profile = "strict"
 
+            keep_pos_keys: Set[str] = set()
+            port_snap = getattr(self, "_portfolio_cache", None) or {}
+            for ap in (port_snap.get("active_positions") or []):
+                t_ap = str(ap.get("title") or "").strip().lower()
+                if t_ap:
+                    keep_pos_keys.add(t_ap)
+                u_ap = str(ap.get("url") or "").strip().rstrip("/")
+                if "/event/" in u_ap:
+                    keep_pos_keys.add(u_ap.split("/event/")[-1].strip().lower())
+                s_ap = str(ap.get("event_slug") or ap.get("slug") or "").strip().lower()
+                if s_ap:
+                    keep_pos_keys.add(s_ap)
+
             dataset = wb.collect_weather_intelligence(
                 max_events=max_events,
                 budget_usd=eff_cap,
                 risk_profile=risk_profile,
+                keep_event_slugs=keep_pos_keys,
             )
             portfolio_ctx = self.build_portfolio_context_for_gemini(dataset, force_audit=(trigger != "daemon_24x7"))
             gemini_enabled = bool(os.environ.get("GEMINI_API_KEY", "").strip())
@@ -3379,6 +3393,7 @@ class WeatherAutoTrader:
                     "risk_profile": risk_profile,
                     "events_analyzed": dataset.get("events_analyzed", 0),
                     "mature_events_count": dataset.get("mature_events_count", 0),
+                    "settled_skipped_count": dataset.get("settled_skipped_count", 0),
                     "high_prob_bets_count": dataset.get("high_prob_bets_count", 0),
                     "top_picks_count": len(top_picks),
                     "position_actions_count": len(pos_actions),
@@ -3395,9 +3410,11 @@ class WeatherAutoTrader:
 
             mat = dataset.get("mature_events_count", 0)
             ev_n = dataset.get("events_analyzed", 0)
+            sk_n = int(dataset.get("settled_skipped_count") or 0)
+            sk_txt = f", selesai-skip: {sk_n}" if sk_n > 0 else ""
             self._log(
                 "INFO",
-                f"Siklus #{self.tick_count} ({trigger} · {risk_profile.upper()}): {ev_n} kota dipindai (matang: {mat}, posisi diaudit: {len(pos_actions)}), "
+                f"Siklus #{self.tick_count} ({trigger} · {risk_profile.upper()}): {ev_n} kota dipindai (matang: {mat}{sk_txt}, posisi diaudit: {len(pos_actions)}), "
                 f"lolos 8-Gate: {len(top_picks)}, eksekusi: {len(executed)} ({self.last_tick_duration_sec}s).",
                 category="SCAN",
                 detail=self.last_scan_summary,
