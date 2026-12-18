@@ -589,7 +589,7 @@ class WeatherAutoTrader:
             "auto_enabled": env_auto,
             "order_style": "limit_instant",  # "limit_instant" | "maker_post_only"
             "capital_usd": float(os.environ.get("BOT_CAPITAL_USD", "100")),
-            "max_events": int(os.environ.get("BOT_MAX_EVENTS", "35")),
+            "max_events": int(os.environ.get("BOT_MAX_EVENTS", "0")),  # 0 = SEMUA KOTA AKTIF
             "model": os.environ.get("GEMINI_MODEL", "gemini-4-carbon"),
             "scan_interval_sec": int(os.environ.get("BOT_SCAN_INTERVAL_SEC", "300")),
             "max_exposure_pct": 80.0,
@@ -604,6 +604,8 @@ class WeatherAutoTrader:
         self.purchased_keys_by_day: Dict[str, List[str]] = {}
         self.purchased_tokens_by_day: Dict[str, List[str]] = {}
         self.logs: List[Dict[str, Any]] = []
+        self._log_seq: int = 0
+        self.audit_log_file: str = os.environ.get("BOT_AUDIT_LOG_FILE", "/tmp/poly_audit_logs.jsonl")
 
         self.is_ticking: bool = False
         self.tick_count: int = 0
@@ -623,17 +625,73 @@ class WeatherAutoTrader:
             if self.live_client.connected and not self.geoblock.get("blocked"):
                 self.config["mode"] = "live"
 
-    def _log(self, level: str, msg: str) -> None:
-        entry = {
-            "ts_utc": _utc_now_iso(),
-            "ts_wib": _wib_now_str(),
-            "level": level.upper(),
-            "msg": msg,
-        }
+    @staticmethod
+    def _scrub_detail(obj: Any) -> Any:
+        """Pastikan tidak ada kunci rahasia yang pernah tercatat di audit log."""
+        if isinstance(obj, dict):
+            out = {}
+            for k, v in obj.items():
+                kl = str(k).lower()
+                if any(s in kl for s in ("private_key", "secret", "password", "api_key", "passphrase", "token_secret")):
+                    out[k] = "[REDACTED]"
+                else:
+                    out[k] = WeatherAutoTrader._scrub_detail(v)
+            return out
+        if isinstance(obj, list):
+            return [WeatherAutoTrader._scrub_detail(x) for x in obj[:50]]
+        if isinstance(obj, str) and len(obj) > 2000:
+            return obj[:2000] + "...[truncated]"
+        return obj
+
+    def _log(
+        self,
+        level: str,
+        msg: str,
+        category: str = "SYSTEM",
+        detail: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        lvl = level.upper()
+        cat = category.upper()
+        clean_detail = self._scrub_detail(detail) if detail is not None else None
         with self._lock:
+            self._log_seq += 1
+            entry: Dict[str, Any] = {
+                "id": self._log_seq,
+                "ts_utc": _utc_now_iso(),
+                "ts_wib": _wib_now_str(),
+                "level": lvl,
+                "category": cat,
+                "msg": msg,
+            }
+            if clean_detail is not None:
+                entry["detail"] = clean_detail
             self.logs.insert(0, entry)
-            self.logs = self.logs[:120]
-        print(f"[bot:{level.lower()}] {msg}", flush=True)
+            self.logs = self.logs[:500]
+        # Simpan JSON Lines di disk lokal untuk diagnostik
+        try:
+            with open(self.audit_log_file, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+        # Cetak terstruktur ke stdout agar otomatis terindeks Google Cloud Logging
+        gcp_sev = "ERROR" if lvl == "ERROR" else ("WARNING" if lvl == "WARN" else "INFO")
+        try:
+            print(
+                json.dumps(
+                    {
+                        "severity": gcp_sev,
+                        "bot_level": lvl,
+                        "category": cat,
+                        "message": msg,
+                        "detail": clean_detail,
+                        "ts_wib": entry["ts_wib"],
+                    },
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
+        except Exception:
+            print(f"[bot:{lvl.lower()}:{cat.lower()}] {msg}", flush=True)
 
     def _save_state(self) -> None:
         with self._lock:
@@ -1052,7 +1110,26 @@ class WeatherAutoTrader:
                 f"{event_title} | {bracket} ({action}) | {shares:.2f} sh @ ${exec_price:.3f} "
                 f"(Modal ${actual_cost:.2f}, Est. Profit +${est_profit:.2f})"
             )
-            self._log("INFO", msg)
+            self._log(
+                "ORDER",
+                msg,
+                category="ORDER",
+                detail={
+                    "order_id": oid,
+                    "mode": mode,
+                    "source": source,
+                    "order_style": order_style,
+                    "post_only": post_only,
+                    "event_title": event_title,
+                    "bracket": bracket,
+                    "action": action,
+                    "price": exec_price,
+                    "shares": shares,
+                    "cost_usd": actual_cost,
+                    "est_profit_usd": est_profit,
+                    "status": order_rec["status"],
+                },
+            )
             if mode == "live":
                 self.live_client.refresh_balance()
             self._save_state()
@@ -1061,9 +1138,10 @@ class WeatherAutoTrader:
     def run_single_tick(self, trigger: str = "daemon_24x7") -> Dict[str, Any]:
         """
         Jalankan 1 siklus lengkap:
-          1. Scan live METAR + Ensemble ECMWF/GFS + CLOB Orderbook + Gemini 4 + 8-Gate Firewall
+          1. Scan live SEMUA kota aktif (METAR + Ensemble ECMWF/GFS + CLOB Orderbook + Gemini 4 + 8-Gate Firewall)
           2. Reconcile open orders (cek fill / auto-cancel TTL 15 menit)
           3. Eksekusi otomatis pick yang LOLOS 8-Gate Firewall jika `auto_enabled=True` & `kill_switch=False`
+          4. Rekam audit log terstruktur (SCAN, GEMINI, FIREWALL, DECISION, ORDER, ERROR)
         """
         if not self._tick_lock.acquire(blocking=False):
             return {"ok": False, "skipped": True, "reason": "Siklus scan sedang berjalan."}
@@ -1078,17 +1156,57 @@ class WeatherAutoTrader:
 
             eff_cap = max(10.0, float(self.config.get("capital_usd") or 100.0))
             if mode == "live" and self.live_client.connected and self.live_client.usdc_balance is not None:
-                # Gunakan total bankroll = saldo bebas + eksposur aktif, dibatasi capital_usd
                 total_acct = self.live_client.usdc_balance + self._current_open_exposure_usd()
                 if total_acct >= 10.0:
                     eff_cap = min(eff_cap, round(total_acct, 2))
 
-            max_events = int(self.config.get("max_events") or 35)
+            max_events = int(self.config.get("max_events") if self.config.get("max_events") is not None else 0)
             model = str(self.config.get("model") or "gemini-4-carbon")
 
             dataset = wb.collect_weather_intelligence(max_events=max_events, budget_usd=eff_cap)
             gemini_enabled = bool(os.environ.get("GEMINI_API_KEY", "").strip())
             gemini_res = wb.call_gemini_analyzer(dataset, model=model) if gemini_enabled else None
+
+            # Audit log hasil Gemini & error API (jika ada)
+            if gemini_res and gemini_res.get("error"):
+                self._log(
+                    "ERROR",
+                    f"Gemini API gagal pada siklus #{self.tick_count + 1}: {gemini_res.get('error')}",
+                    category="GEMINI",
+                    detail={"model": model, "error": gemini_res.get("error"), "trigger": trigger},
+                )
+            elif gemini_res:
+                rej_picks = gemini_res.get("rejected_picks") or []
+                if rej_picks:
+                    self._log(
+                        "FIREWALL",
+                        f"8-Gate Firewall memblokir {len(rej_picks)} kandidat berisiko pada siklus #{self.tick_count + 1}.",
+                        category="FIREWALL",
+                        detail={"rejected_picks": rej_picks, "model_used": gemini_res.get("model_used")},
+                    )
+                if not gemini_res.get("skipped_gemini"):
+                    self._log(
+                        "DECISION",
+                        f"Audit Gemini ({gemini_res.get('model_used', model)}): {len(gemini_res.get('top_picks') or [])} lolos 8-Gate, {len(rej_picks)} ditolak.",
+                        category="GEMINI",
+                        detail={
+                            "model_used": gemini_res.get("model_used"),
+                            "mature_audited_count": gemini_res.get("mature_audited_count"),
+                            "summary_id": gemini_res.get("summary_id"),
+                            "top_picks": [
+                                {
+                                    "event_title": p.get("event_title"),
+                                    "bracket": p.get("bracket"),
+                                    "action": p.get("action"),
+                                    "win_probability_pct": p.get("win_probability_pct"),
+                                    "recommended_buy_usd": p.get("recommended_buy_usd"),
+                                    "max_limit_price": p.get("max_limit_price"),
+                                    "ev_usd": p.get("ev_usd"),
+                                }
+                                for p in (gemini_res.get("top_picks") or [])
+                            ],
+                        },
+                    )
 
             # Kumpulkan harga ask live per token untuk reconcile PAPER Maker order
             live_asks: Dict[str, float] = {}
@@ -1112,6 +1230,12 @@ class WeatherAutoTrader:
                         executed.append(rec)
                     else:
                         skipped_reasons.append(f"{p.get('bracket')}: {msg_ex}")
+                        self._log(
+                            "WARN",
+                            f"Pick lolos 8-Gate tidak dieksekusi ({p.get('event_title')} · {p.get('bracket')}): {msg_ex}",
+                            category="DECISION",
+                            detail={"pick": p.get("order_key"), "reason": msg_ex, "mode": mode},
+                        )
 
             clean_result = {
                 **dataset,
@@ -1122,6 +1246,7 @@ class WeatherAutoTrader:
                 "total_seconds": round(time.time() - t0, 2),
                 "from_cache": False,
                 "cache_age_sec": 0.0,
+                "trigger": trigger,
             }
 
             with self._lock:
@@ -1134,10 +1259,11 @@ class WeatherAutoTrader:
                     "trigger": trigger,
                     "events_analyzed": dataset.get("events_analyzed", 0),
                     "mature_events_count": dataset.get("mature_events_count", 0),
+                    "high_prob_bets_count": dataset.get("high_prob_bets_count", 0),
                     "top_picks_count": len(top_picks),
                     "executed_count": len(executed),
-                    "skipped_reasons": skipped_reasons[:5],
-                    "gemini_skipped_cost_saver": bool((gemini_res or {}).get("skipped_cost_saver")),
+                    "skipped_reasons": skipped_reasons[:10],
+                    "gemini_skipped_cost_saver": bool((gemini_res or {}).get("skipped_gemini")),
                 }
 
             if self._on_scan_complete is not None:
@@ -1146,20 +1272,52 @@ class WeatherAutoTrader:
                 except Exception:
                     pass
 
-            if executed:
-                self._log("INFO", f"Siklus #{self.tick_count} ({trigger}): {len(executed)} order baru dieksekusi dalam {self.last_tick_duration_sec}s.")
-            else:
-                mat = dataset.get("mature_events_count", 0)
-                self._log(
-                    "INFO",
-                    f"Siklus #{self.tick_count} ({trigger}): {dataset.get('events_analyzed', 0)} kota (matang: {mat}), "
-                    f"lolos 8-Gate: {len(top_picks)}, eksekusi: 0 ({self.last_tick_duration_sec}s).",
-                )
+            mat = dataset.get("mature_events_count", 0)
+            ev_n = dataset.get("events_analyzed", 0)
+            self._log(
+                "INFO",
+                f"Siklus #{self.tick_count} ({trigger}): {ev_n} kota dipindai (matang: {mat}, detektor: {dataset.get('high_prob_bets_count', 0)}), "
+                f"lolos 8-Gate: {len(top_picks)}, eksekusi: {len(executed)} ({self.last_tick_duration_sec}s).",
+                category="SCAN",
+                detail=self.last_scan_summary,
+            )
             self._save_state()
             return {"ok": True, "executed": executed, "summary": self.last_scan_summary, "result": clean_result}
+        except Exception as exc:
+            import traceback
+            tb = traceback.format_exc()
+            self._log(
+                "ERROR",
+                f"Gagal menjalankan siklus scan ({trigger}): {exc}",
+                category="SCAN",
+                detail={"trigger": trigger, "error": str(exc), "traceback": tb[-1500:]},
+            )
+            return {"ok": False, "reason": str(exc)}
         finally:
             self.is_ticking = False
             self._tick_lock.release()
+
+    def get_logs(self, level: str = "", category: str = "", q: str = "", limit: int = 200) -> List[Dict[str, Any]]:
+        lvl_f = (level or "").strip().upper()
+        cat_f = (category or "").strip().upper()
+        q_f = (q or "").strip().lower()
+        lim = max(10, min(500, int(limit or 200)))
+        with self._lock:
+            rows = list(self.logs)
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            if lvl_f and lvl_f != "ALL" and r.get("level") != lvl_f:
+                continue
+            if cat_f and cat_f != "ALL" and r.get("category", "SYSTEM") != cat_f:
+                continue
+            if q_f:
+                hay = (str(r.get("msg", "")) + " " + json.dumps(r.get("detail") or {}, ensure_ascii=False)).lower()
+                if q_f not in hay:
+                    continue
+            out.append(r)
+            if len(out) >= lim:
+                break
+        return out
 
     def update_config(self, patch: Dict[str, Any]) -> Tuple[bool, str]:
         with self._lock:
@@ -1197,15 +1355,20 @@ class WeatherAutoTrader:
             if "scan_interval_sec" in patch:
                 self.config["scan_interval_sec"] = max(120, min(1800, int(patch["scan_interval_sec"])))
             if "max_events" in patch:
-                self.config["max_events"] = max(10, min(50, int(patch["max_events"])))
+                mv = int(patch["max_events"])
+                self.config["max_events"] = 0 if mv <= 0 else max(10, min(500, mv))
             if "model" in patch and str(patch["model"]).strip():
                 self.config["model"] = str(patch["model"]).strip()
 
             self._save_state()
+            ev_lbl = "SEMUA" if self.config["max_events"] == 0 else str(self.config["max_events"])
             self._log(
                 "INFO",
                 f"Konfigurasi diperbarui: mode={self.config['mode'].upper()}, auto={self.config['auto_enabled']}, "
-                f"order={self.config['order_style']}, modal=${self.config['capital_usd']:.0f}, max_exp={self.config['max_exposure_pct']:.0f}%.",
+                f"order={self.config['order_style']}, kota={ev_lbl}, modal=${self.config['capital_usd']:.0f}, "
+                f"max_exp={self.config['max_exposure_pct']:.0f}%, interval={int(self.config['scan_interval_sec']/60)}m.",
+                category="CONFIG",
+                detail=dict(self.config),
             )
             return True, "Konfigurasi berhasil disimpan."
 
@@ -1327,11 +1490,6 @@ class WeatherAutoTrader:
 
     def get_status(self) -> Dict[str, Any]:
         port = getattr(self, "_portfolio_cache", None)
-        if port is None and self.live_client.connected:
-            try:
-                port = self.get_portfolio(force=False)
-            except Exception:
-                port = None
         pnl_sum = (port or {}).get("pnl_summary") or {
             "unrealized_pnl_usd": 0.0,
             "unrealized_pnl_pct": 0.0,

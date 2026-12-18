@@ -394,10 +394,10 @@ def calc_expected_value(win_prob_pct: float, safe_spent: float, safe_profit: flo
     return round(ev_usd, 2), round(ev_pct, 2)
 
 
-def fetch_weather_events_24h(max_events: int = 35) -> List[Dict[str, Any]]:
+def fetch_weather_events_24h(max_events: int = 0) -> List[Dict[str, Any]]:
     now = dt.datetime.now(dt.timezone.utc)
     raw_evs = []
-    for off in (0, 100, 200):
+    for off in range(0, 800, 100):
         ch = http_json(f"{GAMMA_API}/events?active=true&closed=false&tag_slug=weather&limit=100&offset={off}")
         raw_evs.extend(ch)
         if len(ch) < 100:
@@ -433,9 +433,11 @@ def fetch_weather_events_24h(max_events: int = 35) -> List[Dict[str, Any]]:
             "volume_24h": float(e.get("volume24hr") or 0.0),
         })
 
-    # Prioritaskan event yang segera cair (hari ini / <= 12 jam) dulu agar peluang lock-in 99% tidak terpotong oleh event besok
+    # Prioritaskan event yang segera cair (hari ini / <= 12 jam) dulu agar peluang lock-in 99% selalu di atas
     filtered.sort(key=lambda x: (0 if x["hrs_end"] <= 12.0 else 1, x["hrs_end"], -x["volume_24h"]))
-    return filtered[:max_events]
+    if max_events and max_events > 0:
+        return filtered[:max_events]
+    return filtered
 
 
 def fetch_metar_batch(icaos: List[str]) -> Dict[str, List[Dict[str, Any]]]:
@@ -512,7 +514,7 @@ def _wind_angle_diff(d1: float, d2: float) -> float:
     return abs(((d2 - d1 + 180.0) % 360.0) - 180.0)
 
 
-def collect_weather_intelligence(max_events: int = 40, budget_usd: float = 100.0) -> Dict[str, Any]:
+def collect_weather_intelligence(max_events: int = 0, budget_usd: float = 100.0) -> Dict[str, Any]:
     now_utc = dt.datetime.now(dt.timezone.utc)
     t0 = time.time()
     items = fetch_weather_events_24h(max_events=max_events)
@@ -1586,8 +1588,8 @@ def call_gemini_analyzer(dataset: Dict[str, Any], model: str = "gemini-4-carbon"
     compact_payload = {
         "scanned_at_utc": dataset["scanned_at_utc"],
         "total_bankroll_usd": dataset["budget_usd"],
-        "pre_detected_high_prob": dataset["high_prob_bets"][:10],
-        "mature_candidates_only": [_strip_internal_event_fields(e) for e in mature_candidates[:12]],
+        "pre_detected_high_prob": dataset["high_prob_bets"][:25],
+        "mature_candidates_only": [_strip_internal_event_fields(e) for e in mature_candidates[:25]],
     }
 
     prompt = (

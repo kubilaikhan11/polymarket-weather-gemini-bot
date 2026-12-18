@@ -172,9 +172,9 @@
         </label>
         <label class="muted">Kota
           <select id="inp-events">
-            <option value="20">20 Kota</option>
-            <option value="35" selected>35 Kota</option>
+            <option value="0" selected>Semua Kota (ALL)</option>
             <option value="50">50 Kota</option>
+            <option value="35">35 Kota</option>
           </select>
         </label>
         <label class="muted">Model
@@ -186,9 +186,9 @@
           </select>
         </label>
         <button id="btn-scan" class="primary" type="button">Scan Manual Sekarang</button>
-        <button id="btn-auto" class="secondary auto-on" type="button" title="Refresh tampilan dashboard tiap 5 menit">
+        <button id="btn-auto" class="secondary auto-on" type="button" title="Sinkron dengan jadwal 5 menit Daemon 24/7 di server (refresh halaman tidak memicu scan baru)">
           <span class="dot"></span>
-          <span id="auto-label" class="mono">UI Refresh: 05:00</span>
+          <span id="auto-label" class="mono">Server 5m: --:--</span>
         </button>
         <a href="/logout" class="secondary" style="text-decoration:none;display:inline-flex;align-items:center;padding:8px 11px;border-radius:8px;border:1px solid var(--border);color:var(--muted);font-size:12.5px;font-weight:600" title="Keluar dari sesi login">Keluar</a>
       </div>
@@ -222,7 +222,7 @@
       </div>
     </section>
 
-    <!-- NAVIGASI 4 TAB UTAMA -->
+    <!-- NAVIGASI 5 TAB UTAMA -->
     <nav class="tabs" role="tablist">
       <button class="tab-btn active" type="button" data-tab="tab-radar" onclick="switchTab('tab-radar')">
         Radar &amp; Kendali 24/7
@@ -235,6 +235,9 @@
       </button>
       <button class="tab-btn" type="button" data-tab="tab-history" onclick="switchTab('tab-history')">
         History <span id="badge-hist" class="tab-badge">0</span>
+      </button>
+      <button class="tab-btn" type="button" data-tab="tab-logs" onclick="switchTab('tab-logs')">
+        Log &amp; Diagnostik <span id="badge-logs" class="tab-badge">0</span>
       </button>
     </nav>
 
@@ -505,12 +508,61 @@
         </div>
       </section>
     </div>
+
+    <!-- ==================== TAB 5: LOG & DIAGNOSTIK TERSTRUKTUR ==================== -->
+    <div id="tab-logs" class="tab-pane">
+      <section class="card">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px">
+          <div>
+            <h2 style="margin:0 0 4px">Audit Log &amp; Diagnostik Kesalahan (Terstruktur)</h2>
+            <div class="muted">Rekaman lengkap setiap siklus scan, keputusan Gemini 4, penolakan 8-Gate Firewall, eksekusi order, dan error/traceback untuk analisis kesalahan.</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="secondary" type="button" onclick="loadAuditLogs()">Refresh Log</button>
+            <a class="btn-link" href="/api/bot/logs/download" download>Download JSON</a>
+          </div>
+        </div>
+
+        <div class="bot-bar" style="margin-top:0">
+          <label class="muted">Level:
+            <select id="log-filter-level" onchange="loadAuditLogs()">
+              <option value="ALL">Semua Level</option>
+              <option value="ERROR">ERROR saja</option>
+              <option value="WARN">WARN</option>
+              <option value="ORDER">ORDER</option>
+              <option value="FIREWALL">FIREWALL (Ditolak)</option>
+              <option value="DECISION">DECISION (Gemini)</option>
+              <option value="INFO">INFO</option>
+            </select>
+          </label>
+          <label class="muted">Kategori:
+            <select id="log-filter-cat" onchange="loadAuditLogs()">
+              <option value="ALL">Semua Kategori</option>
+              <option value="SCAN">SCAN</option>
+              <option value="GEMINI">GEMINI</option>
+              <option value="FIREWALL">FIREWALL</option>
+              <option value="DECISION">DECISION</option>
+              <option value="ORDER">ORDER</option>
+              <option value="WALLET">WALLET</option>
+              <option value="CONFIG">CONFIG</option>
+              <option value="SYSTEM">SYSTEM</option>
+            </select>
+          </label>
+          <label class="muted">Cari:
+            <input id="log-filter-q" type="text" placeholder="Cari kota, error, spread..." style="width:200px" oninput="loadAuditLogs()" />
+          </label>
+          <span id="log-count-lbl" class="muted mono">0 log</span>
+        </div>
+
+        <div id="audit-logs-container" class="log-box mono" style="max-height:560px">Memuat audit log...</div>
+      </section>
+    </div>
   </div>
 
   <script>
-    const AUTO_INTERVAL_SEC = 300; // 5 menit
-    let autoEnabled = true;
-    let remainingSec = AUTO_INTERVAL_SEC;
+    let serverNextTickSec = 0;
+    let serverIsTicking = false;
+    let lastRenderedScanUtc = null;
     let isScanning = false;
 
     const fmt = (n, d = 2) => (n == null || isNaN(n)) ? "-" : Number(n).toLocaleString("id-ID", { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -540,29 +592,59 @@
     function updateAutoUi() {
       const autoBtn = document.getElementById("btn-auto");
       const autoLbl = document.getElementById("auto-label");
-      autoBtn.classList.toggle("auto-on", autoEnabled);
-      if (!autoEnabled) {
-        autoLbl.textContent = "Auto 5m: NONAKTIF";
-      } else if (isScanning) {
-        autoLbl.textContent = "Auto 5m: Scanning...";
+      const daemonOn = Boolean(botStatus && botStatus.config && botStatus.config.auto_enabled && !botStatus.config.kill_switch);
+      autoBtn.classList.toggle("auto-on", daemonOn);
+      if (isScanning || serverIsTicking) {
+        autoLbl.textContent = "Server 5m: Scanning...";
+      } else if (botStatus && !daemonOn) {
+        autoLbl.textContent = "Server 5m: PAUSED";
       } else {
-        autoLbl.textContent = `Auto 5m: ${fmtCountdown(remainingSec)}`;
+        autoLbl.textContent = `Server 5m: ${fmtCountdown(serverNextTickSec)}`;
       }
     }
 
-    async function loadScan(force = false, trigger = "manual") {
+    async function loadLatestOnly() {
+      // HANYA membaca hasil scan terakhir dari Daemon 24/7 — TIDAK PERNAH memicu scan baru saat refresh!
+      try {
+        const res = await fetch("/api/latest");
+        if (res.status === 401) {
+          window.location.href = "/login";
+          return;
+        }
+        if (!res.ok) return;
+        const wrap = await res.json();
+        serverIsTicking = Boolean(wrap.is_ticking);
+        if (typeof wrap.next_tick_in_sec === "number") serverNextTickSec = wrap.next_tick_in_sec;
+        updateAutoUi();
+        if (wrap.ready && wrap.data) {
+          if (wrap.data.scanned_at_utc !== lastRenderedScanUtc) {
+            lastRenderedScanUtc = wrap.data.scanned_at_utc;
+            renderData(wrap.data, wrap.data.trigger === "manual_scan_btn" ? "manual" : "daemon");
+          }
+        } else {
+          document.getElementById("status-line").textContent =
+            wrap.is_ticking
+              ? "Daemon 24/7 sedang menjalankan siklus scan pertama semua kota... (Refresh tidak memicu scan baru)"
+              : `Menunggu jadwal scan pertama Daemon 24/7 (tersisa ${fmtCountdown(serverNextTickSec)}). Klik 'Scan Manual Sekarang' jika ingin scan langsung.`;
+          document.getElementById("gemini-summary").textContent =
+            "Menunggu hasil siklus scan Daemon 24/7 (atau klik 'Scan Manual Sekarang' di kanan atas untuk scan instan).";
+        }
+      } catch (_) {}
+    }
+
+    async function loadScan(force = true, trigger = "manual") {
       if (isScanning) return;
       isScanning = true;
       const btn = document.getElementById("btn-scan");
       const cap = document.getElementById("inp-cap").value || 100;
-      const evs = document.getElementById("inp-events").value || 35;
+      const evs = document.getElementById("inp-events").value;
       const model = document.getElementById("inp-model").value || "gemini-4-carbon";
 
       btn.disabled = true;
-      btn.textContent = trigger === "auto" ? "Auto-Scan Berjalan..." : "Memindai Manual...";
+      btn.textContent = "Memindai Semua Kota...";
       updateAutoUi();
       document.getElementById("status-line").textContent =
-        `${trigger === "auto" ? "[Auto-Scan 5m]" : "[Scan Manual]"} Menarik METAR resmi + Ensemble ECMWF/GFS + CLOB + ${model}...`;
+        `[Scan Manual] Menarik METAR resmi + Ensemble ECMWF/GFS + CLOB untuk ${evs === "0" ? "SEMUA KOTA" : evs + " kota"} + ${model}...`;
 
       try {
         const res = await fetch(`/api/analyze?capital=${encodeURIComponent(cap)}&max_events=${encodeURIComponent(evs)}&model=${encodeURIComponent(model)}&force=${force ? 1 : 0}`);
@@ -572,23 +654,24 @@
         }
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "Gagal memproses scan");
+        lastRenderedScanUtc = data.scanned_at_utc;
         renderData(data, trigger);
+        loadBotStatus();
       } catch (err) {
         document.getElementById("status-line").textContent = "Error: " + err.message;
         document.getElementById("gemini-summary").textContent = "Terjadi kesalahan: " + err.message;
       } finally {
         isScanning = false;
-        remainingSec = AUTO_INTERVAL_SEC;
         btn.disabled = false;
         btn.textContent = "Scan Manual Sekarang";
         updateAutoUi();
       }
     }
 
-    function renderData(d, trigger = "manual") {
-      const modeTag = trigger === "auto" ? "Auto-Scan 5m" : "Scan Manual";
+    function renderData(d, trigger = "daemon") {
+      const modeTag = trigger === "manual" ? "Scan Manual" : "Auto-Scan Server 5m";
       document.getElementById("status-line").textContent =
-        `${modeTag} · ${fmtWib(d.scanned_at_utc)} (${d.total_seconds}s${d.from_cache ? ", cache " + d.cache_age_sec + "s" : ", LIVE"}) · Modal simulasi $${fmt(d.budget_usd, 0)}`;
+        `${modeTag} · ${fmtWib(d.scanned_at_utc)} (${d.total_seconds}s · ${d.events_analyzed} kota${d.from_cache ? ", snapshot server" : ", LIVE"}) · Modal $${fmt(d.budget_usd, 0)}`;
 
       const gEl = document.getElementById("kpi-gemini");
       if (d.gemini_enabled && d.gemini_analysis && d.gemini_analysis.skipped_gemini) {
@@ -953,7 +1036,8 @@
       const maxExp = Number(document.getElementById("inp-max-exp").value || 80);
       const intMin = Number(document.getElementById("inp-interval-min").value || 5);
       const cap = Number(document.getElementById("inp-cap").value || 100);
-      const evs = Number(document.getElementById("inp-events").value || 35);
+      const rawEvs = parseInt(document.getElementById("inp-events").value, 10);
+      const evs = isNaN(rawEvs) ? 0 : rawEvs;
       const model = document.getElementById("inp-model").value || "gemini-4-carbon";
       await botPost("/api/bot/config", {
         order_style: style,
@@ -1170,38 +1254,106 @@
       }
     }
 
-    // Pastikan hero PnL juga ikut ter-update dari polling /api/bot/status
+    // ==================== TAB 5: AUDIT LOG & DIAGNOSTIK ====================
+    function escHtml(s) {
+      return String(s == null ? "" : s)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+    }
+
+    async function loadAuditLogs() {
+      try {
+        const lvl = document.getElementById("log-filter-level").value || "ALL";
+        const cat = document.getElementById("log-filter-cat").value || "ALL";
+        const q = document.getElementById("log-filter-q").value || "";
+        const url = `/api/bot/logs?level=${encodeURIComponent(lvl)}&category=${encodeURIComponent(cat)}&q=${encodeURIComponent(q)}&limit=250`;
+        const res = await fetch(url);
+        if (res.status === 401) { window.location.href = "/login"; return; }
+        if (!res.ok) return;
+        const data = await res.json();
+        document.getElementById("badge-logs").textContent = data.total_buffered != null ? data.total_buffered : (data.count || 0);
+        document.getElementById("log-count-lbl").textContent = `Menampilkan ${data.count} dari ${data.total_buffered} log tersimpan`;
+        const box = document.getElementById("audit-logs-container");
+        const rows = data.logs || [];
+        if (!rows.length) {
+          box.innerHTML = `<span class="muted">Tidak ada log yang cocok dengan filter saat ini.</span>`;
+          return;
+        }
+        box.innerHTML = rows.map((r) => {
+          const lvl = r.level || "INFO";
+          const cat = r.category || "SYSTEM";
+          const lvlCls = lvl === "ERROR" ? "err" : (lvl === "WARN" || lvl === "FIREWALL" ? "warn" : (lvl === "ORDER" || lvl === "DECISION" ? "ok" : "muted"));
+          const detHtml = r.detail
+            ? `<details style="margin-top:4px"><summary class="muted" style="cursor:pointer">Lihat detail JSON diagnostik</summary><pre style="margin:6px 0 2px;padding:8px;background:var(--surface);border-radius:6px;overflow:auto;font-size:11.5px;white-space:pre-wrap">${escHtml(JSON.stringify(r.detail, null, 2))}</pre></details>`
+            : "";
+          return `
+          <div class="log-row" style="padding:7px 4px">
+            <div>
+              <span class="muted">#${r.id || "-"} [${escHtml(r.ts_wib || "")}]</span>
+              <span class="badge ${lvlCls}" style="padding:1px 6px;font-size:11px;margin:0 4px">${escHtml(lvl)}</span>
+              <span class="badge" style="padding:1px 6px;font-size:11px;margin-right:6px">${escHtml(cat)}</span>
+              <span>${escHtml(r.msg || "")}</span>
+            </div>
+            ${detHtml}
+          </div>`;
+        }).join("");
+      } catch (_) {}
+    }
+
+    const _origSwitchTab = window.switchTab;
+    window.switchTab = function(tabId) {
+      _origSwitchTab(tabId);
+      if (tabId === "tab-logs") loadAuditLogs();
+    };
+
+    // Pastikan hero PnL, badge log, dan countdown jadwal server 5m ikut tersinkron
     const _origRenderBotStatus = renderBotStatus;
     renderBotStatus = function(st) {
       _origRenderBotStatus(st);
       if (st && st.pnl_summary) renderHeroPnl(st.pnl_summary);
+      if (st) {
+        serverIsTicking = Boolean(st.is_ticking);
+        if (typeof st.next_tick_in_sec === "number") serverNextTickSec = st.next_tick_in_sec;
+        if (st.config && st.config.max_events != null && !window._evHydrated) {
+          const selEv = document.getElementById("inp-events");
+          const valStr = String(st.config.max_events);
+          if ([...selEv.options].some((o) => o.value === valStr)) selEv.value = valStr;
+          window._evHydrated = true;
+        }
+        updateAutoUi();
+      }
     };
 
+    // Tombol Scan Manual: HANYA ini yang memicu scan di luar jadwal 5 menit server!
     document.getElementById("btn-scan").addEventListener("click", () => loadScan(true, "manual"));
     document.getElementById("btn-auto").addEventListener("click", () => {
-      autoEnabled = !autoEnabled;
-      if (autoEnabled && remainingSec <= 0) remainingSec = AUTO_INTERVAL_SEC;
-      updateAutoUi();
+      loadLatestOnly();
+      loadBotStatus();
+      showToast("Disinkronkan ke jadwal 5 menit Daemon 24/7 di server (tidak memicu scan baru).");
     });
 
+    // Countdown visual mengikuti jadwal server 5 menit (TIDAK memicu scan dari browser!)
     setInterval(() => {
-      if (!autoEnabled || isScanning) return;
-      remainingSec -= 1;
-      if (remainingSec <= 0) {
-        loadScan(true, "auto");
-      } else {
+      if (serverNextTickSec > 0 && !serverIsTicking) {
+        serverNextTickSec -= 1;
         updateAutoUi();
       }
     }, 1000);
 
-    // Polling ringan status daemon 24/7 tiap 12 detik & portofolio/PnL tiap 25 detik
-    setInterval(loadBotStatus, 12000);
+    // Polling ringan pasif (hanya baca snapshot server, 0 beban scan/Gemini!)
+    setInterval(() => {
+      loadBotStatus();
+      loadLatestOnly();
+    }, 15000);
     setInterval(() => loadPortfolio(false), 25000);
 
     updateAutoUi();
     loadBotStatus();
     loadPortfolio(false);
-    loadScan(false, "manual");
+    loadAuditLogs();
+    // Refresh halaman HANYA memuat snapshot terakhir server — TIDAK memicu scan baru!
+    loadLatestOnly();
   </script>
 </body>
 </html>

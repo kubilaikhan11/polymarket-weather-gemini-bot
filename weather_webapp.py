@@ -219,36 +219,35 @@ def _render_login_html(error_msg: str = "") -> bytes:
     return html.encode("utf-8")
 
 
-def run_live_analysis(capital: float, max_events: int, model: str, force: bool = False) -> Dict[str, Any]:
-    cache_key = (round(capital, 2), max_events, model)
+def get_latest_cached_analysis() -> Optional[Dict[str, Any]]:
+    """Ambil hasil scan terakhir dari cache/daemon TANPA pernah memicu scan baru."""
     now = time.time()
-
     with CACHE_LOCK:
-        if (
-            not force
-            and CACHE["data"] is not None
-            and CACHE["key"] == cache_key
-            and (now - CACHE["updated_at"]) < CACHE_TTL_SEC
-        ):
+        if CACHE["data"] is not None:
             cached = dict(CACHE["data"])
             cached["from_cache"] = True
-            cached["cache_age_sec"] = round(now - CACHE["updated_at"], 1)
+            cached["cache_age_sec"] = round(max(0.0, now - CACHE["updated_at"]), 1)
             return cached
+    if TRADER.last_dataset_result is not None:
+        cached = dict(TRADER.last_dataset_result)
+        cached["from_cache"] = True
+        return cached
+    return None
 
-    # Single-flight lock: cegah 2 tab/auto-scan menembak Gemini API bersamaan
+
+def run_live_analysis(capital: float, max_events: int, model: str, force: bool = False) -> Dict[str, Any]:
+    cache_key = (round(capital, 2), max_events, model)
+    if not force:
+        latest = get_latest_cached_analysis()
+        if latest is not None:
+            return latest
+
+    # Single-flight lock: cegah 2 klik bersamaan menembak Gemini API bersamaan
     with SCAN_LOCK:
-        now = time.time()
-        with CACHE_LOCK:
-            if (
-                not force
-                and CACHE["data"] is not None
-                and CACHE["key"] == cache_key
-                and (now - CACHE["updated_at"]) < CACHE_TTL_SEC
-            ):
-                cached = dict(CACHE["data"])
-                cached["from_cache"] = True
-                cached["cache_age_sec"] = round(now - CACHE["updated_at"], 1)
-                return cached
+        if not force:
+            latest = get_latest_cached_analysis()
+            if latest is not None:
+                return latest
 
         t0 = time.time()
         dataset = wb.collect_weather_intelligence(max_events=max_events, budget_usd=capital)
@@ -264,12 +263,49 @@ def run_live_analysis(capital: float, max_events: int, model: str, force: bool =
             "total_seconds": round(time.time() - t0, 2),
             "from_cache": False,
             "cache_age_sec": 0.0,
+            "trigger": "manual_scan_btn",
         }
 
         with CACHE_LOCK:
             CACHE["key"] = cache_key
             CACHE["updated_at"] = time.time()
             CACHE["data"] = result
+
+        # Catat scan manual juga ke Structured Audit Log agar bisa dianalisis
+        try:
+            top_n = len((gemini_res or {}).get("top_picks") or [])
+            rej_list = (gemini_res or {}).get("rejected_picks") or []
+            if gemini_res and gemini_res.get("error"):
+                TRADER._log(
+                    "ERROR",
+                    f"[Scan Manual] Gemini API error: {gemini_res.get('error')}",
+                    category="GEMINI",
+                    detail={"model": model, "error": gemini_res.get("error")},
+                )
+            elif rej_list:
+                TRADER._log(
+                    "FIREWALL",
+                    f"[Scan Manual] 8-Gate Firewall memblokir {len(rej_list)} kandidat.",
+                    category="FIREWALL",
+                    detail={"rejected_picks": rej_list},
+                )
+            TRADER._log(
+                "INFO",
+                f"[Scan Manual] {dataset.get('events_analyzed', 0)} kota dipindai (matang: {dataset.get('mature_events_count', 0)}), "
+                f"lolos 8-Gate: {top_n} ({result['total_seconds']}s).",
+                category="SCAN",
+                detail={
+                    "trigger": "manual_scan_btn",
+                    "max_events": max_events,
+                    "events_analyzed": dataset.get("events_analyzed", 0),
+                    "mature_events_count": dataset.get("mature_events_count", 0),
+                    "top_picks_count": top_n,
+                    "rejected_count": len(rej_list),
+                    "model": model,
+                },
+            )
+        except Exception:
+            pass
 
         return result
 
@@ -368,6 +404,21 @@ class WeatherWebHandler(http.server.BaseHTTPRequestHandler):
             self._redirect("/login", code=303, extra_headers=[("Set-Cookie", self._cookie_header("", 0))])
             return
 
+        if parsed.path == "/api/latest":
+            if not self._is_authenticated():
+                self._send_json(401, {"error": "Unauthorized. Silakan login terlebih dahulu."})
+                return
+            latest = get_latest_cached_analysis()
+            st = TRADER.get_status()
+            self._send_json(200, {
+                "ready": latest is not None,
+                "data": latest,
+                "is_ticking": st["is_ticking"],
+                "next_tick_in_sec": st["next_tick_in_sec"],
+                "scan_interval_sec": st["config"].get("scan_interval_sec", 300),
+            })
+            return
+
         if parsed.path == "/api/bot/status":
             if not self._is_authenticated():
                 self._send_json(401, {"error": "Unauthorized. Silakan login terlebih dahulu."})
@@ -387,6 +438,46 @@ class WeatherWebHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(500, {"error": str(exc)})
             return
 
+        if parsed.path == "/api/bot/logs":
+            if not self._is_authenticated():
+                self._send_json(401, {"error": "Unauthorized. Silakan login terlebih dahulu."})
+                return
+            qs = urllib.parse.parse_qs(parsed.query)
+            level = (qs.get("level") or [""])[0]
+            category = (qs.get("category") or [""])[0]
+            q = (qs.get("q") or [""])[0]
+            try:
+                limit = int((qs.get("limit") or ["200"])[0])
+            except ValueError:
+                limit = 200
+            rows = TRADER.get_logs(level=level, category=category, q=q, limit=limit)
+            self._send_json(200, {"count": len(rows), "total_buffered": len(TRADER.logs), "logs": rows})
+            return
+
+        if parsed.path == "/api/bot/logs/download":
+            if not self._is_authenticated():
+                self._send_json(401, {"error": "Unauthorized. Silakan login terlebih dahulu."})
+                return
+            rows = TRADER.get_logs(limit=500)
+            payload = json.dumps(
+                {
+                    "exported_at_wib": pat._wib_now_str(),
+                    "config": TRADER.config,
+                    "tick_count": TRADER.tick_count,
+                    "total_logs": len(rows),
+                    "logs": rows,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Disposition", 'attachment; filename="polymarket-weather-audit-logs.json"')
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
         if parsed.path == "/api/analyze":
             if not self._is_authenticated():
                 self._send_json(401, {"error": "Unauthorized. Silakan login terlebih dahulu."})
@@ -394,7 +485,8 @@ class WeatherWebHandler(http.server.BaseHTTPRequestHandler):
             qs = urllib.parse.parse_qs(parsed.query)
             try:
                 capital = max(10.0, min(10000.0, float(qs.get("capital", ["100"])[0])))
-                max_events = max(10, min(50, int(qs.get("max_events", ["35"])[0])))
+                raw_me = int(qs.get("max_events", ["0"])[0])
+                max_events = 0 if raw_me <= 0 else max(10, min(500, raw_me))
                 model = qs.get("model", [os.environ.get("GEMINI_MODEL", "gemini-4-carbon")])[0]
                 if model not in ALLOWED_MODELS:
                     model = "gemini-4-carbon"
