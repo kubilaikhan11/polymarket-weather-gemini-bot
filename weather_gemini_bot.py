@@ -888,6 +888,8 @@ def collect_weather_intelligence(
         rem_min_by_model: Dict[str, float] = {}
         full_max_by_model: Dict[str, float] = {}
         full_min_by_model: Dict[str, float] = {}
+        peak_hr_by_model: Dict[str, float] = {}
+        trough_hr_by_model: Dict[str, float] = {}
         cloud_now, wind_now, hum_now, wdir_now, pres_now = None, None, None, None, None
         rem_clouds: List[float] = []
         rem_wdirs: List[float] = []
@@ -897,6 +899,7 @@ def collect_weather_intelligence(
         for m_suf, series in temp_series_by_model.items():
             rem_vals: List[float] = []
             full_vals: List[float] = []
+            full_hr_vals: List[Tuple[float, float]] = []
             for idx_h, (ts_str, tv) in enumerate(zip(h_times, series)):
                 if tv is None or not ts_str.startswith(target_date):
                     continue
@@ -904,6 +907,8 @@ def collect_weather_intelligence(
                 full_vals.append(val_u)
                 try:
                     hr_dt = dt.datetime.fromisoformat(ts_str).replace(tzinfo=local_tz)
+                    hr_f = round(hr_dt.hour + hr_dt.minute / 60.0, 2)
+                    full_hr_vals.append((hr_f, val_u))
                     if hr_dt >= local_now - dt.timedelta(minutes=30):
                         rem_vals.append(val_u)
                         if m_suf == "best_match":
@@ -929,8 +934,53 @@ def collect_weather_intelligence(
                 rem_max_by_model[m_suf] = round(max(rem_vals), 1)
                 rem_min_by_model[m_suf] = round(min(rem_vals), 1)
             if full_vals:
-                full_max_by_model[m_suf] = round(max(full_vals), 1)
-                full_min_by_model[m_suf] = round(min(full_vals), 1)
+                f_max = max(full_vals)
+                f_min = min(full_vals)
+                full_max_by_model[m_suf] = round(f_max, 1)
+                full_min_by_model[m_suf] = round(f_min, 1)
+                # Jam puncak/lembah TERAKHIR dalam toleransi 0.15°C dari ekstrem (konservatif bila plateau 2-3 jam)
+                tol_u = c_to_delta(0.15, unit)
+                if full_hr_vals:
+                    peak_hrs = [h for h, v in full_hr_vals if (f_max - v) <= tol_u]
+                    trough_hrs = [h for h, v in full_hr_vals if (v - f_min) <= tol_u]
+                    if peak_hrs:
+                        peak_hr_by_model[m_suf] = max(peak_hrs)
+                    if trough_hrs:
+                        trough_hr_by_model[m_suf] = max(trough_hrs)
+
+        # Jam puncak (Highest) atau lembah (Lowest) dinamis lintas musim & belahan bumi (konservatif: ambil paling lambat dari 3 model!)
+        if kind == "highest":
+            fc_peak_hour: Optional[float] = round(max(peak_hr_by_model.values()), 1) if peak_hr_by_model else None
+        else:
+            fc_peak_hour = round(max(trough_hr_by_model.values()), 1) if trough_hr_by_model else None
+        fc_peak_local = (
+            f"{int(round(fc_peak_hour * 60)) // 60:02d}:{int(round(fc_peak_hour * 60)) % 60:02d}"
+            if fc_peak_hour is not None else None
+        )
+        hours_since_peak = round(local_hour - fc_peak_hour, 2) if (fc_peak_hour is not None and target_date == local_today_str) else None
+        is_late_night_peak = bool(fc_peak_hour is not None and fc_peak_hour >= 19.0)
+        fc_peak_warning = (
+            ("WARM_FRONT_MALAM" if kind == "highest" else "COLD_FRONT_MALAM")
+            if is_late_night_peak else None
+        )
+
+        # Jendela mulai dinamis berbasis fc_peak_hour (adaptif musim dingin/panas & Utara/Selatan):
+        #   - Normal solar peak (11:00..18:30): Strict buka (peak - 0.5j), Agresif (peak - 1.5j)
+        #   - Puncak dini hari (< 11:00, suhu turun sepanjang hari): boleh buka mulai 12:00 / 11:00
+        #   - Warm front malam (>= 19:00): tunda jendela pra-puncak hingga mendekati jam puncak malam!
+        if fc_peak_hour is not None:
+            if 11.0 <= fc_peak_hour <= 18.5:
+                dyn_high_start_hr = max(11.5, fc_peak_hour - 1.5) if rp_name == "aggressive" else max(12.0, fc_peak_hour - 0.5)
+                dyn_yes_min_hr = max(12.0, fc_peak_hour + (0.0 if rp_name == "aggressive" else 0.5))
+            elif fc_peak_hour < 11.0:
+                dyn_high_start_hr = 11.0 if rp_name == "aggressive" else 12.0
+                dyn_yes_min_hr = 12.5 if rp_name == "aggressive" else 13.5
+            else:
+                dyn_high_start_hr = min(20.0, fc_peak_hour - 1.0)
+                dyn_yes_min_hr = min(22.0, fc_peak_hour + 0.5)
+        else:
+            dyn_high_start_hr = 13.0 if rp_name == "aggressive" else 14.0
+            dyn_yes_min_hr = float(rp["yes_late_aft_hour"])
 
         cloud_rem_min = int(round(min(rem_clouds))) if rem_clouds else None
         cloud_rem_max = int(round(max(rem_clouds))) if rem_clouds else None
@@ -1214,11 +1264,15 @@ def collect_weather_intelligence(
                         fc_ref=fc_rem_max_worst,
                     )
 
-            # Kasus B: LATE-DAY LOCK YES (HIGHEST)
-            in_highest_post_sunset = (is_after_sunset or hours_remaining <= 3.0)
+            # Kasus B: LATE-DAY LOCK YES (HIGHEST) — adaptif terhadap fc_peak_hour lintas musim + blokir jika ada WARM_FRONT_MALAM!
+            in_highest_post_sunset = (
+                (is_after_sunset or hours_remaining <= 3.0)
+                and (not is_late_night_peak or (fc_peak_hour is not None and local_hour >= fc_peak_hour))
+            )
             in_highest_late_afternoon = (
                 not in_highest_post_sunset
-                and local_hour >= rp["yes_late_aft_hour"]
+                and not is_late_night_peak
+                and local_hour >= dyn_yes_min_hr
                 and (hours_since_sunset is not None and hours_since_sunset >= -rp["yes_late_aft_before_ss_h"])
             )
             if (
@@ -1262,7 +1316,7 @@ def collect_weather_intelligence(
                         prob=prob_b,
                         sim=sim_yes,
                         reason_txt=(
-                            f"{tag_b}: Jam {local_now.strftime('%H:%M')} lokal (sunset {sunset_local or '-'}, sisa {hours_remaining:.1f}j). "
+                            f"{tag_b}: Jam {local_now.strftime('%H:%M')} lokal (puncak fc {fc_peak_local or '-'}, sunset {sunset_local or '-'}, sisa {hours_remaining:.1f}j). "
                             f"Puncak METAR {obs_max:.1f}°{unit} (bulat {obs_max_rounded}°{unit}), suhu terbaru turun ke {latest_temp:.1f}°{unit} "
                             f"(tren 3j {trend_txt}), worst-case 3 model ECMWF/GFS {fc_rem_max_worst:.1f}°{unit} "
                             f"(margin {margin_below_peak_c:.1f}°C di bawah puncak, spread {model_spread_c:.1f}°C)."
@@ -1272,7 +1326,7 @@ def collect_weather_intelligence(
                         fc_ref=fc_rem_max_worst,
                     )
 
-            # Kasus C: OUT-OF-RANGE NO (HIGHEST) — selaras 1:1 dengan 8-Gate (sisi atas `gap_above_c` MAUPUN sisi bawah `gap_below_c`)
+            # Kasus C: OUT-OF-RANGE NO (HIGHEST) — selaras 1:1 dengan 8-Gate + adaptif musim via dyn_high_start_hr (`fc_peak_hour`)
             already_math_no_hi = (obs_max_rounded is not None and obs_max_rounded > hi)
             if (
                 kind == "highest"
@@ -1281,8 +1335,8 @@ def collect_weather_intelligence(
                 and not metar_stale
                 and obs_max is not None
                 and fc_rem_max_worst is not None
-                and -0.5 <= hours_remaining <= (11.0 if rp_name == "aggressive" else 10.5)
-                and local_hour >= (13.0 if rp_name == "aggressive" else 14.0)
+                and -0.5 <= hours_remaining <= 12.5
+                and (local_hour >= dyn_high_start_hr or (is_after_sunset and not is_late_night_peak))
                 and model_spread_c <= rp["detect_oor_spread_c"]
                 and sim_no["best_ask"] >= rp["highest_min_ask"]
             ):
@@ -1387,6 +1441,7 @@ def collect_weather_intelligence(
                 and lo <= obs_min_rounded <= hi
                 and -0.5 <= hours_remaining <= rp["lowest_max_hrs_rem"]
                 and local_hour >= rp["lowest_min_hour"]
+                and (not is_late_night_peak or (fc_peak_hour is not None and local_hour >= fc_peak_hour))
                 and latest_temp is not None
                 and fc_rem_min_worst is not None
                 and model_spread_c <= rp["detect_model_spread_c"]
@@ -1415,7 +1470,7 @@ def collect_weather_intelligence(
                         fc_ref=fc_rem_min_worst,
                     )
 
-        # Klasifikasi Jendela Matang berbasis profil risiko aktif
+        # Klasifikasi Jendela Matang berbasis profil risiko aktif + jam puncak dinamis lintas musim (`fc_peak_hour`)
         has_math_lock_ev = any(
             b["slug"] == ev.get("slug") and b["lock_type"] == "MATHEMATICAL_LOCK_NO"
             for b in high_prob_bets
@@ -1424,14 +1479,21 @@ def collect_weather_intelligence(
             is_time_mature = (
                 target_date == local_today_str
                 and (
-                    local_hour >= (13.0 if rp_name == "aggressive" else 14.0)
-                    or (hours_since_sunset is not None and hours_since_sunset >= (-3.5 if rp_name == "aggressive" else -2.0))
-                    or hours_remaining <= (11.0 if rp_name == "aggressive" else 10.0)
+                    local_hour >= dyn_high_start_hr
+                    or (
+                        not is_late_night_peak
+                        and (
+                            is_after_sunset
+                            or (hours_since_sunset is not None and hours_since_sunset >= (-3.5 if rp_name == "aggressive" else -2.0))
+                        )
+                    )
                 )
             )
             win_lbl = "LOCK_MATEMATIS" if has_math_lock_ev else (
-                "PASCA_SUNSET" if is_after_sunset else (
-                    "JENDELA_HIGHEST_SORE" if is_time_mature else "BELUM_MATANG"
+                "WARM_FRONT_MALAM" if (is_late_night_peak and is_time_mature) else (
+                    "PASCA_SUNSET" if (is_after_sunset and not is_late_night_peak) else (
+                        "JENDELA_HIGHEST_SORE" if is_time_mature else "BELUM_MATANG"
+                    )
                 )
             )
         else:
@@ -1440,7 +1502,9 @@ def collect_weather_intelligence(
                 and (local_hour >= rp["lowest_min_hour"] or hours_remaining <= rp["lowest_max_hrs_rem"])
             )
             win_lbl = "LOCK_MATEMATIS" if has_math_lock_ev else (
-                "JENDELA_LOWEST_MALAM" if is_time_mature else "BELUM_MATANG"
+                "COLD_FRONT_MALAM" if (is_late_night_peak and is_time_mature) else (
+                    "JENDELA_LOWEST_MALAM" if is_time_mature else "BELUM_MATANG"
+                )
             )
         is_mature_window = bool(has_math_lock_ev or is_time_mature)
 
@@ -1458,6 +1522,10 @@ def collect_weather_intelligence(
             "sunset_local": sunset_local,
             "is_after_sunset": is_after_sunset,
             "hours_since_sunset": hours_since_sunset,
+            "fc_peak_hour": fc_peak_hour,
+            "fc_peak_local": fc_peak_local,
+            "hours_since_peak": hours_since_peak,
+            "fc_peak_warning": fc_peak_warning,
             "hours_remaining": round(hours_remaining, 1),
             "is_mature_window": is_mature_window,
             "window_label": win_lbl,
@@ -1765,17 +1833,35 @@ def validate_and_filter_gemini_picks(
         if not is_math_lock and best_ask < min_mkt_ask:
             meteo_fails.append(f"Kontradiksi pasar: harga CLOB ${best_ask:.3f} (< {int(min_mkt_ask*100)}%) tanpa bukti lock matematis METAR")
 
-        # Gate 6: Jendela matang & proteksi exact bracket BUY YES (MUTLAK)
+        # Gate 6: Jendela matang dinamis (`fc_peak_hour` lintas musim) & proteksi exact bracket BUY YES (MUTLAK)
         if kind == "highest" and side == "YES" and hi < 999:
-            in_post_ss = (after_sunset or hrs_rem <= 3.0)
+            fc_pk = ev.get("fc_peak_hour")
+            is_warm_front_night = (fc_pk is not None and float(fc_pk) >= 19.0)
+            if fc_pk is not None:
+                pk_f = float(fc_pk)
+                if 11.0 <= pk_f <= 18.5:
+                    dyn_yes_hr = max(12.0, pk_f + (0.0 if rp_name == "aggressive" else 0.5))
+                elif pk_f < 11.0:
+                    dyn_yes_hr = 12.5 if rp_name == "aggressive" else 13.5
+                else:
+                    dyn_yes_hr = min(22.0, pk_f + 0.5)
+            else:
+                dyn_yes_hr = float(rp["yes_late_aft_hour"])
+            in_post_ss = (
+                (after_sunset or hrs_rem <= 3.0)
+                and (not is_warm_front_night or (fc_pk is not None and loc_hr >= float(fc_pk)))
+            )
             in_late_aft = (
                 not in_post_ss
-                and loc_hr >= rp["yes_late_aft_hour"]
+                and not is_warm_front_night
+                and loc_hr >= dyn_yes_hr
                 and hrs_since_ss is not None
                 and hrs_since_ss >= -rp["yes_late_aft_before_ss_h"]
             )
             if not (in_post_ss or in_late_aft):
-                meteo_fails.append(f"Belum masuk jendela matang Highest (lokal {ev.get('local_now')}, sunset {ev.get('sunset_local')}) — exact bracket '{bracket_obj['label']}' masih bisa terlampaui")
+                pk_txt = f", puncak fc {ev.get('fc_peak_local')}" if ev.get("fc_peak_local") else ""
+                wf_txt = " [WARM FRONT MALAM]" if is_warm_front_night else ""
+                meteo_fails.append(f"Belum masuk jendela matang Highest (lokal {ev.get('local_now')}{pk_txt}, sunset {ev.get('sunset_local')}{wf_txt}) — exact bracket '{bracket_obj['label']}' masih bisa terlampaui")
             if fc_rem_max_w is not None and fc_rem_max_w >= hi + 0.3:
                 meteo_fails.append(f"Prakiraan worst-case ECMWF/GFS ({fc_rem_max_w}°{unit}) berpotensi melampaui batas atas {hi:g}°{unit}")
             if obs_max is not None and ev.get("latest_temp") is not None and fc_rem_max_w is not None:
@@ -1792,8 +1878,12 @@ def validate_and_filter_gemini_picks(
                     meteo_fails.append(f"Pra-sunset wajib konsensus pasar >= ${rp['yes_late_aft_min_ask']:.2f} (aktual ${best_ask:.3f})")
 
         if kind == "lowest" and side == "YES" and lo > -999:
+            fc_pk_lo = ev.get("fc_peak_hour")
+            is_cold_front_night = (fc_pk_lo is not None and float(fc_pk_lo) >= 19.0)
             if loc_hr < rp["lowest_min_hour"] and hrs_rem > rp["lowest_max_hrs_rem"]:
                 meteo_fails.append(f"Belum masuk jendela matang Lowest malam (>= {int(rp['lowest_min_hour']):02d}:00 lokal; sekarang {ev.get('local_now')})")
+            if is_cold_front_night and loc_hr < float(fc_pk_lo):
+                meteo_fails.append(f"COLD FRONT MALAM terdeteksi (lembah suhu diprediksi jam {ev.get('fc_peak_local')}; sekarang {ev.get('local_now')}) — suhu masih bisa jatuh di bawah minimum hari ini")
             if fc_rem_min_w is not None and fc_rem_min_w <= lo - 0.3:
                 meteo_fails.append(f"Prakiraan terdingin 3 model ({fc_rem_min_w}°{unit}) berpotensi menembus bawah {lo:g}°{unit}")
             if obs_min is not None and ev.get("latest_temp") is not None and fc_rem_min_w is not None:
@@ -1988,14 +2078,24 @@ def _strip_internal_event_fields(ev: Dict[str, Any]) -> Dict[str, Any]:
 def _slim_event_for_gemini(ev: Dict[str, Any]) -> Dict[str, Any]:
     """
     Pangkas bracket mati/tidak likuid sebelum dikirim ke Gemini 4 agar ukuran prompt ~75% lebih ramping
-    dan audit selesai dalam 15-35 detik (tanpa mengurangi akurasi meteorologi).
+    dan audit selesai dalam 15-35 detik (tetap mempertahankan kandidat Taker & Maker Sniper 0% Fee).
     """
     out = dict(ev)
     kept = []
     for b in (ev.get("brackets") or []):
         yes_ok = (0.60 <= float(b.get("yes_ask") or 0.0) <= 0.985) and float(b.get("yes_safe_buy_usd") or 0.0) >= 5.0
         no_ok = (0.60 <= float(b.get("no_ask") or 0.0) <= 0.985) and float(b.get("no_safe_buy_usd") or 0.0) >= 5.0
-        if not (yes_ok or no_ok):
+        yes_maker_ok = (
+            0.50 <= float(b.get("yes_best_bid") or 0.0) <= 0.955
+            and float(b.get("yes_ask") or 0.0) > float(b.get("yes_best_bid") or 0.0) + 0.015
+            and float(b.get("yes_bid_depth_5c_usd") or 0.0) >= 8.0
+        )
+        no_maker_ok = (
+            0.50 <= float(b.get("no_best_bid") or 0.0) <= 0.955
+            and float(b.get("no_ask") or 0.0) > float(b.get("no_best_bid") or 0.0) + 0.015
+            and float(b.get("no_bid_depth_5c_usd") or 0.0) >= 8.0
+        )
+        if not (yes_ok or no_ok or yes_maker_ok or no_maker_ok):
             continue
         slim_b = {
             k: v for k, v in b.items()
@@ -2330,10 +2430,13 @@ def call_gemini_analyzer(
         "     atau ada perubahan arah angin tajam (`wind_dir_rem_shift_deg >= 60°` / angin darat-foehn) yang bisa memicu lonjakan suhu sore!\n"
         "   - VETO `LOWEST` malam jika `pressure_change_rem_hpa <= -3.5 hPa` atau langit mendadak cerah (`cloud_rem_min_pct <= 15%`) + angin tenang "
         "     yang memicu pendinginan radiatif / cold front sebelum 23:59 lokal!\n"
-        "3. JENDELA MATANG SESUAI PROFIL AKTIF:\n"
-        f"   - `HIGHEST` exact/bounded BUY YES: Pasca-sunset butuh turun >= {rp['yes_post_ss_drop_c']:.1f}°C; pra-sunset (>={rp['yes_late_aft_hour']:.1f} lokal) butuh turun >= {rp['yes_late_aft_drop_c']:.1f}°C, "
+        "3. JENDELA MATANG DINAMIS LINTAS MUSIM (`fc_peak_local`, `hours_since_peak`, `fc_peak_warning`) SESUAI PROFIL AKTIF:\n"
+        "   - Cek `fc_peak_local` (jam puncak/lembah suhu terkonservatif dari 3 model ECMWF+GFS+best_match) dan `hours_since_peak`:\n"
+        "     * Musim dingin (puncak ~12:00–13:00, sunset ~15:30) boleh matang lebih cepat setelah melewati `fc_peak_local`; musim panas (puncak ~16:00–17:00) WAJIB sabar menunggu lewat `fc_peak_local`.\n"
+        "     * WAJIB VETO `BUY YES` (Highest maupun Lowest) jika `fc_peak_warning` berisi `WARM_FRONT_MALAM` atau `COLD_FRONT_MALAM` (ekstrem suhu diprediksi >= 19:00 malam) dan jam lokal belum melampaui `fc_peak_local`!\n"
+        f"   - `HIGHEST` exact/bounded BUY YES: Pasca-sunset (tanpa Warm Front Malam) butuh turun >= {rp['yes_post_ss_drop_c']:.1f}°C; pra-sunset (setelah melewati `fc_peak_local`) butuh turun >= {rp['yes_late_aft_drop_c']:.1f}°C, "
         f"tren 3j <= {rp['yes_late_aft_trend_c']:.1f}°C, spread <= {rp['yes_late_aft_spread_c']:.1f}°C, pasar >= ${rp['yes_late_aft_min_ask']:.2f}.\n"
-        f"   - `LOWEST` BUY YES: Jendela >= {int(rp['lowest_min_hour']):02d}:00 lokal, margin di atas minimum subuh >= {rp['lowest_above_c']:.1f}°C, pasar >= ${rp['lowest_min_ask']:.2f}.\n"
+        f"   - `LOWEST` BUY YES: Jendela >= {int(rp['lowest_min_hour']):02d}:00 lokal (tanpa Cold Front Malam), margin di atas minimum subuh >= {rp['lowest_above_c']:.1f}°C, pasar >= ${rp['lowest_min_ask']:.2f}.\n"
         f"   - `BUY NO` non-Math-Lock: wajib jarak margin ke prakiraan multi-model >= {rp['no_margin_c']:.1f}°C.\n"
         "   - LOCK MATEMATIS 99.5%+ (24 jam): `metar_obs_max_rounded > hi` (highest BUY NO) atau `metar_obs_min_rounded < lo` (lowest BUY NO).\n"
         f"4. MULTI-MODEL CONSENSUS (ECMWF + GFS + best_match): VETO jika `model_spread_c > {rp['max_model_spread_c']:.1f}°C`, atau jika ada bias model 2-3°C terhadap observasi METAR aktual!\n"

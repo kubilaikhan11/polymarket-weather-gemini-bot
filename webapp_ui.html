@@ -881,18 +881,22 @@
         const spreadWarn = (e.model_spread_c != null && e.model_spread_c > 2.2) ? ' class="err"' : '';
         const ageTxt = e.metar_age_min != null ? `${Math.round(e.metar_age_min)}m` : "-";
         const staleTag = e.metar_stale ? ' <span class="err">BASI</span>' : '';
+        const winBadgeCls = e.fc_peak_warning ? "err" : "ok";
         const winBadge = e.is_mature_window
-          ? `<span class="badge ok" style="font-size:10.5px;padding:1px 6px">${(e.window_label || "MATANG").replace(/_/g, " ")}</span>`
-          : `<span class="muted">Belum matang</span>`;
+          ? `<span class="badge ${winBadgeCls}" style="font-size:10.5px;padding:1px 6px">${(e.window_label || "MATANG").replace(/_/g, " ")}</span>`
+          : (e.fc_peak_warning ? `<span class="badge err" style="font-size:10.5px;padding:1px 6px">${e.fc_peak_warning.replace(/_/g, " ")}</span>` : `<span class="muted">Belum matang</span>`);
         const cloudRng = (e.cloud_rem_min_pct != null && e.cloud_rem_max_pct != null)
           ? `${e.cloud_rem_min_pct}-${e.cloud_rem_max_pct}%`
           : (e.cloud_cover_pct != null ? `${e.cloud_cover_pct}%` : "-");
         const pChg = e.pressure_change_rem_hpa != null ? `${Number(e.pressure_change_rem_hpa) >= 0 ? "+" : ""}${fmt(e.pressure_change_rem_hpa, 1)}hPa` : "";
         const wShift = e.wind_dir_rem_shift_deg != null ? `Δ${Math.round(e.wind_dir_rem_shift_deg)}°` : "";
+        const peakLbl = e.fc_peak_local
+          ? `<div class="muted">${e.kind === "lowest" ? "Min" : "Puncak"} ${e.fc_peak_local}${e.fc_peak_warning ? ' <span class="err">⚠</span>' : ""}</div>`
+          : "";
         return `
         <tr>
           <td><strong>${e.event_title}</strong><div class="muted mono">${e.icao} · ${e.kind.toUpperCase()} · ${e.has_t_group ? "T-0.1°C" : "Int °C"} · ${winBadge}</div></td>
-          <td class="num mono">${(e.local_now || "").slice(-5)} / ${e.sunset_local || "-"}${e.is_after_sunset ? ' <span class="ok">☾</span>' : ""}</td>
+          <td class="num mono">${(e.local_now || "").slice(-5)} / ${e.sunset_local || "-"}${e.is_after_sunset ? ' <span class="ok">☾</span>' : ""}${peakLbl}</td>
           <td class="num mono">${fmt(e.hours_remaining, 1)}j</td>
           <td class="num mono">${obsExt != null ? fmt(obsExt, 1) + "°" + e.unit : "-"}</td>
           <td class="num mono">${e.latest_temp != null ? fmt(e.latest_temp, 1) + "°" + e.unit : "-"} <span class="muted">(${ageTxt})</span>${staleTag}</td>
