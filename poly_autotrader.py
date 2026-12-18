@@ -2114,6 +2114,7 @@ class WeatherAutoTrader:
                     if live_open_ids is not None and oid and oid not in live_open_ids:
                         o["status"] = "FILLED"
                         o["filled_at_wib"] = _wib_now_str()
+                        self._mark_bought(str(o.get("order_key") or ""), str(o.get("token_id") or ""))
                         self.trade_history.insert(0, dict(o))
                         self._log("INFO", f"[LIVE TERISI] {o['event_title']} | {o['bracket']} {o['action']} @ ${o['price']:.3f} (${o['cost_usd']:.2f})", category="ORDER")
                         changed = True
@@ -2136,6 +2137,7 @@ class WeatherAutoTrader:
                     if mkt_ask is not None and mkt_ask > 0 and mkt_ask <= float(o["price"]):
                         o["status"] = "FILLED"
                         o["filled_at_wib"] = _wib_now_str()
+                        self._mark_bought(str(o.get("order_key") or ""), str(o.get("token_id") or ""))
                         self.trade_history.insert(0, dict(o))
                         self._log("INFO", f"[PAPER MAKER TERISI] {o['event_title']} | {o['bracket']} {o['action']} @ ${o['price']:.3f} (${o['cost_usd']:.2f})", category="ORDER")
                         changed = True
@@ -2183,21 +2185,54 @@ class WeatherAutoTrader:
         if changed:
             self._save_state()
 
+    def _current_city_exposure_usd(self, event_title: str, slug: str = "", url: str = "") -> float:
+        """Hitung total modal aktif (posisi LIVE + open order BUY) yang sudah terpasang di 1 kota."""
+        mode = self.config.get("mode", "paper")
+        t_norm = (event_title or "").strip().lower()
+        s_norm = (slug or "").strip().lower()
+        u_norm = (url or "").strip().lower()
+        total = 0.0
+        with self._lock:
+            for o in self.open_orders:
+                if o.get("status") != "OPEN" or o.get("mode", "paper") != mode:
+                    continue
+                if str(o.get("action") or "").upper().startswith("SELL"):
+                    continue
+                ot = str(o.get("event_title") or "").strip().lower()
+                ou = str(o.get("url") or "").strip().lower()
+                ok_slug = str(o.get("order_key") or "").split("|")[0].strip().lower()
+                if (t_norm and ot == t_norm) or (s_norm and ok_slug == s_norm) or (u_norm and ou == u_norm):
+                    total += float(o.get("cost_usd") or 0.0)
+            if mode == "live":
+                port = getattr(self, "_portfolio_cache", None)
+                if isinstance(port, dict):
+                    for ap in (port.get("active_positions") or []):
+                        if bool(ap.get("redeemable")):
+                            continue
+                        apt = str(ap.get("title") or "").strip().lower()
+                        apu = str(ap.get("url") or "").strip().lower()
+                        if (t_norm and apt == t_norm) or (u_norm and apu == u_norm) or (s_norm and s_norm in apu):
+                            total += float(ap.get("cost_usd") or 0.0)
+        return round(total, 2)
+
     def execute_pick(self, pick: Dict[str, Any], source: str = "auto") -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         """
         Eksekusi 1 rekomendasi yang sudah lolos 8-Gate Firewall (baik auto 24/7 maupun klik manual dari web).
+        Mendukung Limit Instant, Maker Post-Only, Maker Sniper 0% Fee, dan Multi-Bracket Ladder City Cap.
         """
         with self._lock:
             if self.config.get("kill_switch"):
                 return False, "Kill Switch sedang AKTIF. Nonaktifkan Kill Switch dulu untuk transaksi.", None
 
             mode = self.config.get("mode", "paper")
-            order_style = self.config.get("order_style", "limit_instant")
+            post_only_forced = bool(pick.get("post_only_forced")) or (str(pick.get("execution_mode") or "") == "maker_sniper")
+            order_style = "maker_sniper" if post_only_forced else self.config.get("order_style", "limit_instant")
             max_exp_pct = float(self.config.get("max_exposure_pct") or 80.0)
             max_daily = int(self.config.get("max_daily_trades") or 0)
 
             token_id = str(pick.get("token_id") or "").strip()
-            order_key = str(pick.get("order_key") or f"{pick.get('slug')}|{pick.get('target_date')}|{pick.get('bracket')}|{pick.get('action')}")
+            ev_slug = str(pick.get("slug") or "")
+            order_key = str(pick.get("order_key") or f"{ev_slug}|{pick.get('target_date')}|{pick.get('bracket')}|{pick.get('action')}")
             event_title = str(pick.get("event_title") or "Unknown Event")
             bracket = str(pick.get("bracket") or "")
             action = str(pick.get("action") or "BUY YES")
@@ -2214,8 +2249,19 @@ class WeatherAutoTrader:
             min_prob_req = float(rp["min_win_prob_pct"])
             if not token_id:
                 return False, "Token ID CLOB tidak tersedia untuk market ini.", None
-            if max_limit <= 0.05 or max_limit > 0.985 or best_ask <= 0.05 or best_ask > 0.985:
-                return False, f"Harga tidak aman (best_ask ${best_ask:.3f}, max_limit ${max_limit:.3f}).", None
+            if post_only_forced:
+                if max_limit < 0.50 or max_limit > 0.965 or (best_ask > 0 and max_limit >= best_ask):
+                    return False, f"Harga Maker Sniper tidak aman (maker ${max_limit:.3f}, ask ${best_ask:.3f}).", None
+                # Batasi maks 3 antrian pasif Maker Sniper bersamaan agar kas tidak terkunci penuh
+                open_snipers = sum(
+                    1 for o in self.open_orders
+                    if o.get("status") == "OPEN" and o.get("mode", "paper") == mode and o.get("order_style") == "maker_sniper"
+                )
+                if source != "manual" and open_snipers >= 3:
+                    return False, "Batas 3 antrian pasif Maker Sniper bersamaan tercapai — tunggu order terisi/batal dulu.", None
+            else:
+                if max_limit <= 0.05 or max_limit > 0.985 or best_ask <= 0.05 or best_ask > 0.985:
+                    return False, f"Harga tidak aman (best_ask ${best_ask:.3f}, max_limit ${max_limit:.3f}).", None
             if win_prob < min_prob_req:
                 return False, f"Probabilitas {win_prob:.1f}% di bawah ambang {rp['label']} ({min_prob_req:.1f}%).", None
 
@@ -2241,11 +2287,25 @@ class WeatherAutoTrader:
                 avail_bal = float(self.paper_balance_usd)
             bankroll_base = self._effective_bankroll(refresh_live=False)
 
+            # Cek Multi-Bracket Ladder City Exposure Cap real-time (maks 50% Strict / 55% Aggressive per kota)
+            lock_tag = str(pick.get("lock_verified") or "")
+            is_pre_sunset = (lock_tag == "LATE_AFTERNOON_COOLING_LOCK")
+            city_cap_pct = float(rp["city_cap_pre_pct"] if is_pre_sunset else rp["city_cap_high_pct"])
+            city_cap_usd = round(bankroll_base * city_cap_pct, 2)
+            city_used_usd = self._current_city_exposure_usd(event_title, slug=ev_slug, url=str(pick.get("url") or ""))
+            rem_city_usd = max(0.0, round(city_cap_usd - city_used_usd, 2))
+            if rem_city_usd < 5.0:
+                return (
+                    False,
+                    f"Batas kumulatif kota ({int(city_cap_pct*100)}% = ${city_cap_usd:.0f}, terpakai ${city_used_usd:.2f}) sudah penuh.",
+                    None,
+                )
+
             current_exp = self._current_open_exposure_usd()
             max_exp_usd = round(bankroll_base * (max_exp_pct / 100.0), 2)
             rem_exp_usd = max(0.0, round(max_exp_usd - current_exp, 2))
 
-            buy_usd = min(rec_usd, avail_bal, rem_exp_usd)
+            buy_usd = min(rec_usd, avail_bal, rem_exp_usd, rem_city_usd)
             if buy_usd < 5.0:
                 return (
                     False,
@@ -2254,10 +2314,15 @@ class WeatherAutoTrader:
                 )
 
             # Tentukan harga & gaya order
-            post_only = (order_style == "maker_post_only")
+            post_only = post_only_forced or (order_style == "maker_post_only")
             if post_only:
-                raw_price = min(max_limit, max(0.05, best_ask - tick_size))
+                if best_ask > 0:
+                    raw_price = min(max_limit, max(0.05, best_ask - tick_size))
+                else:
+                    raw_price = max_limit
                 exec_price = round_to_tick(raw_price, tick_size)
+                if best_ask > 0 and exec_price >= best_ask:
+                    exec_price = round_to_tick(max(0.05, best_ask - tick_size), tick_size)
             else:
                 raw_price = min(max_limit, 0.985, max(best_ask, vwap_price))
                 exec_price = round_to_tick(raw_price, tick_size)
@@ -2265,7 +2330,7 @@ class WeatherAutoTrader:
             shares = math.floor((buy_usd / exec_price) * 100.0) / 100.0
             if shares < min_order_size:
                 needed_usd = round(min_order_size * exec_price, 2)
-                if needed_usd <= min(avail_bal, rem_exp_usd, float(pick.get("alloc_cap_usd") or rec_usd)):
+                if needed_usd <= min(avail_bal, rem_exp_usd, rem_city_usd, float(pick.get("alloc_cap_usd") or rec_usd)):
                     shares = round(min_order_size, 2)
                     buy_usd = needed_usd
                 else:
@@ -2291,7 +2356,7 @@ class WeatherAutoTrader:
                     return False, f"Gagal kirim order ke Polymarket CLOB: {exc}", None
             else:
                 oid = f"paper-{int(time.time() * 1000)}"
-                # Di PAPER mode: limit_instant dianggap langsung terisi pada VWAP/exec_price; maker_post_only masuk antrian OPEN
+                # Di PAPER mode: limit_instant dianggap langsung terisi pada VWAP/exec_price; maker masuk antrian OPEN
                 is_filled_now = not post_only
                 self.paper_balance_usd = round(max(0.0, self.paper_balance_usd - actual_cost), 4)
 
@@ -2311,7 +2376,7 @@ class WeatherAutoTrader:
                 "action": action,
                 "token_id": token_id,
                 "order_key": order_key,
-                "lock_verified": pick.get("lock_verified") or "",
+                "lock_verified": lock_tag,
                 "win_probability_pct": win_prob,
                 "price": exec_price,
                 "shares": shares,
@@ -2320,15 +2385,16 @@ class WeatherAutoTrader:
                 "status": "FILLED" if is_filled_now else "OPEN",
             }
 
-            self._mark_bought(order_key, token_id)
             if is_filled_now:
+                self._mark_bought(order_key, token_id)
                 order_rec["filled_at_wib"] = _wib_now_str()
                 self.trade_history.insert(0, order_rec)
                 self.trade_history = self.trade_history[:300]
             else:
+                # Saat OPEN, anti-double-buy dilindungi oleh self.open_orders; jika batal TTL 15m tanpa terisi, bracket tidak terkunci permanen!
                 self.open_orders.insert(0, order_rec)
 
-            style_lbl = "MAKER 0% FEE" if post_only else "LIMIT INSTANT"
+            style_lbl = "MAKER SNIPER 0% FEE" if post_only_forced else ("MAKER 0% FEE" if post_only else "LIMIT INSTANT")
             state_lbl = "TERISI" if is_filled_now else "OPEN ANTRIAN"
             msg = (
                 f"[{mode.upper()} {source.upper()} · {style_lbl} · {state_lbl}] "
@@ -2578,11 +2644,17 @@ class WeatherAutoTrader:
                     None,
                 )
 
-            # Cooldown anti-churning 15 menit untuk ADD & TP dini (STOP_LOSS darurat, TP instan >= $0.988, & klik manual LEWATI cooldown!)
+            # Cooldown anti-churning 15 menit untuk ADD & TP dini (STOP_LOSS darurat, TP instan >= $0.988, Capital Recycling >= $0.975, & klik manual LEWATI cooldown!)
             cooldown = int(self.config.get("position_cooldown_sec") or 900)
             tp_bypass_thresh = float(self.config.get("watchdog_tp_bid_threshold") or 0.988)
             raw_bid_or_tgt = max(float(act_obj.get("best_bid") or 0.0), float(act_obj.get("target_price") or 0.0))
-            is_instant_tp_bypass = (act == "TAKE_PROFIT" and raw_bid_or_tgt >= tp_bypass_thresh)
+            is_instant_tp_bypass = (
+                act == "TAKE_PROFIT"
+                and (
+                    raw_bid_or_tgt >= tp_bypass_thresh
+                    or (source == "capital_recycle" and raw_bid_or_tgt >= 0.975)
+                )
+            )
             last_act_ts = float(self.position_action_cooldowns.get(aid) or 0.0)
             if source != "manual" and act != "STOP_LOSS" and not is_instant_tp_bypass and (time.time() - last_act_ts) < cooldown:
                 rem = int(cooldown - (time.time() - last_act_ts))
@@ -2794,6 +2866,181 @@ class WeatherAutoTrader:
 
             return False, f"Aksi posisi tidak dikenal: {act}", None
 
+    def _maybe_recycle_capital_for_picks(
+        self,
+        top_picks: List[Dict[str, Any]],
+        dataset: Dict[str, Any],
+    ) -> List[Dict[str, Any]]:
+        """
+        Upgrade #3 — Smart Capital Recycling (Putar Modal Dinamis):
+        HANYA aktif saat:
+          1. Mode LIVE, auto_enabled=True, auto_manage_positions=True, wallet terkoneksi, tidak geo-blocked.
+          2. Ada minimal 1 pick baru di `top_picks` yang belum dibeli, ber-upside kuat (>= 4% ROI),
+             DAN kas bebas saat ini < 25% total ekuitas (atau kurang untuk mengeksekusi pick baru).
+          3. Ada posisi LIVE lama yang SUDAH PROFIT (`best_bid > avg_price`), `best_bid >= $0.975`,
+             `profit_captured >= 80%`, memiliki likuiditas bid nyata, dan berbeda token/kota dengan pick baru.
+        Mencairkan posisi lama terdekat ke $1.00 (maks 2 posisi per siklus) agar kas segera bebas untuk kota baru!
+        """
+        recycled_recs: List[Dict[str, Any]] = []
+        if not top_picks:
+            return recycled_recs
+        if (
+            self.config.get("mode") != "live"
+            or not self.config.get("auto_enabled")
+            or not self.config.get("auto_manage_positions", True)
+            or self.config.get("kill_switch")
+            or not self.live_client.connected
+            or self.geoblock.get("blocked")
+        ):
+            return recycled_recs
+
+        # Saring pick baru yang belum dibeli & punya potensi ROI kuat (>= 4% -> jelas lebih tinggi dari sisa ~2% posisi >= $0.975)
+        waiting_picks: List[Dict[str, Any]] = []
+        for p in top_picks:
+            tid = str(p.get("token_id") or "")
+            okey = str(p.get("order_key") or "")
+            if not tid or self._is_already_bought(okey, tid):
+                continue
+            px = float(p.get("max_limit_price") or p.get("vwap_price") or 0.99)
+            if px <= 0.05 or px >= 0.962:
+                continue
+            upside_roi = (1.0 - px) / px
+            if upside_roi >= 0.04:
+                waiting_picks.append(p)
+        if not waiting_picks:
+            return recycled_recs
+
+        self.live_client.refresh_balance()
+        avail_bal = float(self.live_client.usdc_balance or 0.0)
+        bankroll = max(1.0, self._effective_bankroll(refresh_live=False))
+        free_cash_ratio = avail_bal / bankroll
+        total_needed_usd = sum(float(p.get("recommended_buy_usd") or 0.0) for p in waiting_picks)
+        max_exp_usd = round(bankroll * (float(self.config.get("max_exposure_pct") or 80.0) / 100.0), 2)
+        rem_exp_usd = max(0.0, round(max_exp_usd - self._current_open_exposure_usd(), 2))
+
+        # Jika kas masih leluasa (>= 25% ekuitas) DAN cukup untuk seluruh waiting_picks & exposure, TIDAK perlu recycle!
+        if free_cash_ratio >= 0.25 and avail_bal >= total_needed_usd and rem_exp_usd >= min(total_needed_usd, 10.0):
+            return recycled_recs
+
+        port = self.get_portfolio(force=True)
+        active_positions = list(port.get("active_positions") or [])
+        if not active_positions:
+            return recycled_recs
+
+        waiting_tids = {str(p.get("token_id") or "") for p in waiting_picks}
+        waiting_titles = {str(p.get("event_title") or "").strip().lower() for p in waiting_picks}
+        open_sell_aids = {
+            str(o.get("asset_id") or o.get("token_id") or "")
+            for o in (port.get("clob_open_orders") or [])
+            if str(o.get("side") or "").upper() == "SELL"
+        }
+
+        now_ts = time.time()
+        cand_pos = []
+        for pos in active_positions:
+            aid = str(pos.get("asset_id") or "")
+            title_l = str(pos.get("title") or "").strip().lower()
+            cur_size = float(pos.get("current_size") or 0.0)
+            avg_px = float(pos.get("avg_price") or 0.0)
+            if (
+                not aid
+                or bool(pos.get("redeemable"))
+                or cur_size < 1.0
+                or avg_px <= 0.0
+                or aid in waiting_tids
+                or title_l in waiting_titles
+                or aid in open_sell_aids
+            ):
+                continue
+            if (now_ts - float(self._recent_closed_sell_ts.get(aid) or 0.0)) < 90.0:
+                continue
+            cand_pos.append(pos)
+        if not cand_pos:
+            return recycled_recs
+
+        books = wb.fetch_clob_books([str(p["asset_id"]) for p in cand_pos])
+        recycle_ready: List[Tuple[float, Dict[str, Any]]] = []
+        for pos in cand_pos:
+            aid = str(pos["asset_id"])
+            bk = books.get(aid)
+            if not isinstance(bk, dict):
+                continue
+            bid_lvls = sorted(
+                [(float(x["price"]), float(x["size"])) for x in (bk.get("bids") or []) if float(x.get("price") or 0) > 0 and float(x.get("size") or 0) > 0],
+                key=lambda z: z[0],
+                reverse=True,
+            )
+            if not bid_lvls:
+                continue
+            best_bid = bid_lvls[0][0]
+            avg_px = float(pos.get("avg_price") or 0.0)
+            cur_size = float(pos.get("current_size") or 0.0)
+            if best_bid < 0.975 or best_bid <= avg_px:
+                continue
+            prof_cap_pct = ((best_bid - avg_px) / max(0.001, 1.0 - avg_px)) * 100.0 if avg_px < 0.999 else 0.0
+            if prof_cap_pct < 80.0:
+                continue
+            bid_depth_1c = round(sum(px * sz for px, sz in bid_lvls if px >= best_bid - 0.01 - 1e-9), 2)
+            min_liq = min(2.0, round(cur_size * best_bid * 0.25, 2))
+            if bid_depth_1c < min_liq:
+                continue
+            tick_sz = 0.001 if best_bid >= 0.96 else 0.01
+            if bk.get("tick_size") is not None:
+                try:
+                    bt = float(bk["tick_size"])
+                    if 0.001 <= bt <= 0.05:
+                        tick_sz = bt
+                except (TypeError, ValueError):
+                    pass
+            neg_risk = bool(bk.get("neg_risk")) if bk.get("neg_risk") is not None else True
+            est_realized = round((best_bid - avg_px) * cur_size, 2)
+            recycle_ready.append((
+                best_bid,
+                {
+                    "asset_id": aid,
+                    "title": str(pos.get("title") or "Unknown Position"),
+                    "outcome": str(pos.get("outcome") or "-"),
+                    "url": pos.get("url") or "",
+                    "icao": "-",
+                    "action": "TAKE_PROFIT",
+                    "urgency": "HIGH",
+                    "sell_pct": 100.0,
+                    "sell_shares": math.floor(cur_size * 100.0) / 100.0,
+                    "current_size": cur_size,
+                    "avg_price": avg_px,
+                    "best_bid": best_bid,
+                    "target_price": best_bid,
+                    "tick_size": tick_sz,
+                    "neg_risk": neg_risk,
+                    "post_only": False,
+                    "profit_captured_pct": round(prof_cap_pct, 1),
+                    "est_realized_pnl_usd": est_realized,
+                    "reasoning_id": (
+                        f"Smart Capital Recycling: kas tipis (${avail_bal:.2f}, {free_cash_ratio*100:.0f}% ekuitas) saat "
+                        f"{len(waiting_picks)} peluang +EV baru menunggu. Cairkan profit @ ${best_bid:.3f} ({prof_cap_pct:.1f}% terkunci)."
+                    ),
+                },
+            ))
+
+        # Urutkan dari best_bid TERTINGGI dulu (sisa upside paling tipis -> paling ideal dicairkan)
+        recycle_ready.sort(key=lambda z: z[0], reverse=True)
+        for _bid, tp_act in recycle_ready[:2]:
+            ok_r, msg_r, rec_r = self.execute_position_action(tp_act, source="capital_recycle")
+            if ok_r and rec_r:
+                recycled_recs.append(rec_r)
+                self._log(
+                    "ORDER",
+                    f"[CAPITAL RECYCLING] Kas tipis (${avail_bal:.2f}) saat peluang baru +EV menunggu — cairkan profit "
+                    f"{tp_act['title']} ({tp_act['outcome']}) @ ${tp_act['best_bid']:.3f} ({tp_act['profit_captured_pct']:.1f}% terkunci): {msg_r}",
+                    category="ORDER",
+                    detail={"recycled": tp_act, "waiting_picks_count": len(waiting_picks)},
+                )
+                self.live_client.refresh_balance()
+                avail_bal = float(self.live_client.usdc_balance or 0.0)
+                if avail_bal >= total_needed_usd:
+                    break
+        return recycled_recs
+
     def run_single_tick(self, trigger: str = "daemon_24x7") -> Dict[str, Any]:
         """
         Jalankan 1 siklus lengkap:
@@ -2947,7 +3194,17 @@ class WeatherAutoTrader:
                                 detail={"action": pa.get("action"), "asset_id": pa.get("asset_id"), "reason": msg_pa},
                             )
 
-                # Prioritas 2: Eksekusi Peluang Baru yang lolos 8-Gate Firewall
+                # Prioritas 1.5 (Upgrade #3 — Smart Capital Recycling): jika kas tipis < 25% & peluang +EV baru menunggu,
+                # cairkan posisi lama profit >= $0.975 (profit captured >= 80%) agar modal langsung berputar!
+                if top_picks and mode == "live" and self.config.get("auto_manage_positions", True):
+                    try:
+                        recycled = self._maybe_recycle_capital_for_picks(top_picks, dataset)
+                        if recycled:
+                            executed.extend(recycled)
+                    except Exception as exc_rec:
+                        self._log("WARN", f"Smart Capital Recycling dilewati karena error: {exc_rec}", category="ORDER")
+
+                # Prioritas 2: Eksekusi Peluang Baru yang lolos 8-Gate Firewall (termasuk Maker Sniper & Multi-Bracket Ladder)
                 for p in top_picks:
                     ok_ex, msg_ex, rec = self.execute_pick(p, source="auto")
                     if ok_ex and rec:
@@ -3236,6 +3493,10 @@ class WeatherAutoTrader:
                 src = str(matched.get("source") or "").lower()
                 if "watchdog_take_profit" in src:
                     cc["exec_source"] = "Auto TP Cepat · Watchdog 30d"
+                    cc["exit_type"] = "TAKE_PROFIT"
+                    cc["status"] = "TAKE PROFIT"
+                elif "capital_recycle_take_profit" in src:
+                    cc["exec_source"] = "Auto TP Recycle · Putar Modal"
                     cc["exit_type"] = "TAKE_PROFIT"
                     cc["status"] = "TAKE PROFIT"
                 elif "auto_take_profit" in src:

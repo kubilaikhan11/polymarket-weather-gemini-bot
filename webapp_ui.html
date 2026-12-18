@@ -791,6 +791,9 @@
             const evBadge = p.ev_usd != null
               ? `<span class="badge mono ok">EV ${Number(p.ev_usd) >= 0 ? "+" : ""}$${fmt(p.ev_usd, 2)} (${fmt(p.ev_pct, 2)}%)</span>`
               : "";
+            const sniperBadge = (p.post_only_forced || p.execution_mode === "maker_sniper")
+              ? `<span class="badge mono" style="background:rgba(14,116,144,0.16);color:var(--primary);border-color:var(--primary)">MAKER SNIPER 0% FEE</span>`
+              : "";
             return `
             <div class="card" style="background:var(--bg);margin-bottom:12px">
               <div class="pick-head">
@@ -798,23 +801,24 @@
                   <span class="badge ok">#${p.rank || i + 1} · ${p.action} '${p.bracket}'</span>
                   <span class="badge mono">${p.icao || "-"} · Sisa ${fmt(p.hours_remaining, 1)} jam</span>
                   <span class="badge">${p.lock_verified || p.risk_level || "VERIFIED"}</span>
+                  ${sniperBadge}
                   <span class="badge mono">Alokasi ${fmt(allocPctAct, 1)}% (Maks ${fmt(allocPctCap, 0)}%)</span>
                   ${evBadge}
                   <h2 style="margin-top:8px">${p.event_title}</h2>
                 </div>
                 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-                  <button class="primary sm" type="button" onclick="manualBuyPick(${i})">Beli Manual ($${fmt(recUsd, 2)})</button>
+                  <button class="primary sm" type="button" onclick="manualBuyPick(${i})">${p.post_only_forced ? "Antre Maker" : "Beli Manual"} ($${fmt(recUsd, 2)})</button>
                   ${p.url ? `<a class="btn-link" href="${p.url}" target="_blank" rel="noopener">Buka Polymarket &rarr;</a>` : ""}
                 </div>
               </div>
               ${thinWarn}
               <div class="pick-metrics">
                 <div class="mini">
-                  <div class="muted">Win Prob vs Breakeven+Fee</div>
+                  <div class="muted">Win Prob vs Breakeven${p.post_only_forced ? " (0% Fee)" : "+Fee"}</div>
                   <div class="stat-val mono ok">${fmt(p.win_probability_pct, 1)}% <span class="muted" style="font-size:12px">(BE ${fmt(p.breakeven_prob_pct, 1)}%)</span></div>
                 </div>
                 <div class="mini">
-                  <div class="muted">Saran Beli (${fmt(allocPctAct, 1)}% Modal · Limit &le; $${fmt(limPrice, 3)})</div>
+                  <div class="muted">Saran ${p.post_only_forced ? "Antre Maker" : "Beli"} (${fmt(allocPctAct, 1)}% Modal · Limit &le; $${fmt(limPrice, 3)})</div>
                   <div class="stat-val mono" style="font-size:17px">$${fmt(recUsd, 2)} <span class="muted">(${fmt(p.shares_to_buy, 1)} sh)</span></div>
                 </div>
                 <div class="mini">
@@ -853,17 +857,20 @@
       const detEl = document.getElementById("detector-list");
       const bets = d.high_prob_bets || [];
       if (!bets.length) {
-        detEl.innerHTML = `<p class="muted">Belum ada lock-in fisika/matematis &ge;98,5% dengan likuiditas 2 arah sehat &amp; EV positif di detik ini. Sistem menahan rekomendasi demi keamanan modal.</p>`;
+        detEl.innerHTML = `<p class="muted">Belum ada lock-in fisika/matematis &ge;${minProbTxt} dengan likuiditas 2 arah sehat &amp; EV positif di detik ini. Sistem menahan rekomendasi demi keamanan modal.</p>`;
       } else {
-        detEl.innerHTML = bets.slice(0, 8).map((b) => `
+        detEl.innerHTML = bets.slice(0, 8).map((b) => {
+          const snTag = (b.post_only_forced || b.execution_mode === "maker_sniper") ? " · MAKER SNIPER 0%" : "";
+          return `
           <div style="padding:10px 0;border-bottom:1px solid var(--border)">
             <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">
-              <strong>[${b.side} · ${b.lock_type}] ${b.event_title} — '${b.bracket}' (${b.icao})</strong>
+              <strong>[${b.side} · ${b.lock_type}${snTag}] ${b.event_title} — '${b.bracket}' (${b.icao})</strong>
               <span class="mono ok">Est. ${fmt(b.est_win_prob_pct, 1)}% (EV +$${fmt(b.ev_usd, 2)}) · Alokasi ${fmt(b.alloc_pct_actual, 1)}% ($${fmt(b.sim_100.safe_buy_usd, 2)} &le; $${fmt(b.sim_100.safe_limit_price, 3)}, Spr ${fmt((b.bid_ask_spread || 0) * 100, 1)}¢) &rarr; +$${fmt(b.sim_100.safe_net_profit_usd, 2)}</span>
             </div>
             <div class="muted" style="margin-top:4px">${b.reason} <a href="${b.url}" target="_blank" style="color:var(--primary)">Buka &rarr;</a></div>
           </div>
-        `).join("");
+        `;
+        }).join("");
       }
 
       // Render Cities Table (prioritaskan kota matang di atas, lalu sisa jam terkecil)
