@@ -286,7 +286,10 @@
         `${modeTag} · ${fmtWib(d.scanned_at_utc)} (${d.total_seconds}s${d.from_cache ? ", cache " + d.cache_age_sec + "s" : ", LIVE"}) · Modal simulasi $${fmt(d.budget_usd, 0)}`;
 
       const gEl = document.getElementById("kpi-gemini");
-      if (d.gemini_enabled && d.gemini_analysis && !d.gemini_analysis.error) {
+      if (d.gemini_enabled && d.gemini_analysis && d.gemini_analysis.skipped_gemini) {
+        gEl.textContent = "HEMAT KUOTA";
+        gEl.className = "stat-val ok";
+      } else if (d.gemini_enabled && d.gemini_analysis && !d.gemini_analysis.error) {
         gEl.textContent = "AKTIF";
         gEl.className = "stat-val ok";
       } else if (d.gemini_enabled && d.gemini_analysis && d.gemini_analysis.error) {
@@ -297,9 +300,11 @@
         gEl.className = "stat-val warn";
       }
       const actualModel = (d.gemini_analysis && d.gemini_analysis.model_used) || d.gemini_model || "-";
-      document.getElementById("kpi-model").textContent = actualModel;
+      const auditedN = d.gemini_analysis && d.gemini_analysis.mature_audited_count != null ? ` · Audit ${d.gemini_analysis.mature_audited_count} kota` : "";
+      document.getElementById("kpi-model").textContent = actualModel + auditedN;
       document.getElementById("kpi-events").textContent = d.events_analyzed;
-      document.getElementById("kpi-time").textContent = `Scan data: ${d.scan_seconds}s`;
+      const matN = d.mature_events_count != null ? d.mature_events_count : 0;
+      document.getElementById("kpi-time").textContent = `${matN} kota matang · Scan ${d.scan_seconds}s`;
 
       const picks = (d.gemini_analysis && Array.isArray(d.gemini_analysis.top_picks)) ? d.gemini_analysis.top_picks : [];
       const rejected = (d.gemini_analysis && Array.isArray(d.gemini_analysis.rejected_picks)) ? d.gemini_analysis.rejected_picks : [];
@@ -322,7 +327,7 @@
       } else {
         sumEl.textContent = (d.gemini_analysis && d.gemini_analysis.summary_id) || "Analisa selesai.";
         if (!picks.length) {
-          picksEl.innerHTML = `<div class="caution" style="border-left-color:var(--primary);color:var(--fg)"><strong>TAHAN MODAL (0 Transaksi):</strong> Belum ada market cuaca yang lolos 7-Gate Firewall Akurasi &ge;98,5% + EV positif detik ini. Auto-scan 5 menit akan terus memantau hingga muncul peluang lock-in valid.</div>`;
+          picksEl.innerHTML = `<div class="caution" style="border-left-color:var(--primary);color:var(--fg)"><strong>TAHAN MODAL (0 Transaksi):</strong> Belum ada market cuaca yang lolos Veto Meteorologi + 7-Gate Firewall Akurasi &ge;98,5% + EV positif detik ini. Auto-scan 5 menit akan terus memantau hingga muncul peluang lock-in valid.</div>`;
         } else {
           picksEl.innerHTML = picks.map((p, i) => {
             const recUsd = p.recommended_buy_usd != null ? Number(p.recommended_buy_usd) : Number(d.budget_usd);
@@ -364,7 +369,7 @@
                   <div class="stat-val mono" style="font-size:16px">$${fmt(p.safe_liquidity_usd, 1)} <span class="muted" style="font-size:12px">(±${fmt(p.model_spread_c, 1)}°C)</span></div>
                 </div>
               </div>
-              <div><strong>Analisa Gemini:</strong> ${p.reasoning_id || ""}</div>
+              <div><strong>Analisa Veto Gemini:</strong> ${p.reasoning_id || ""}</div>
               ${p.caution_id ? `<div class="caution"><strong>Waspada:</strong> ${p.caution_id}</div>` : ""}
             </div>
           `;
@@ -402,23 +407,31 @@
         `).join("");
       }
 
-      // Render Cities Table
-      const evs = [...(d.events || [])].sort((a, b) => a.hours_remaining - b.hours_remaining);
+      // Render Cities Table (prioritaskan kota matang di atas, lalu sisa jam terkecil)
+      const evs = [...(d.events || [])].sort((a, b) => (b.is_mature_window ? 1 : 0) - (a.is_mature_window ? 1 : 0) || a.hours_remaining - b.hours_remaining);
       document.getElementById("cities-body").innerHTML = evs.map((e) => {
         const obsExt = e.kind === "lowest" ? e.metar_obs_min : e.metar_obs_max;
         const worstFc = e.kind === "lowest" ? e.fc_rem_min_worst : e.fc_rem_max_worst;
         const spreadWarn = (e.model_spread_c != null && e.model_spread_c > 2.2) ? ' class="err"' : '';
         const ageTxt = e.metar_age_min != null ? `${Math.round(e.metar_age_min)}m` : "-";
         const staleTag = e.metar_stale ? ' <span class="err">BASI</span>' : '';
+        const winBadge = e.is_mature_window
+          ? `<span class="badge ok" style="font-size:10.5px;padding:1px 6px">${(e.window_label || "MATANG").replace(/_/g, " ")}</span>`
+          : `<span class="muted">Belum matang</span>`;
+        const cloudRng = (e.cloud_rem_min_pct != null && e.cloud_rem_max_pct != null)
+          ? `${e.cloud_rem_min_pct}-${e.cloud_rem_max_pct}%`
+          : (e.cloud_cover_pct != null ? `${e.cloud_cover_pct}%` : "-");
+        const pChg = e.pressure_change_rem_hpa != null ? `${Number(e.pressure_change_rem_hpa) >= 0 ? "+" : ""}${fmt(e.pressure_change_rem_hpa, 1)}hPa` : "";
+        const wShift = e.wind_dir_rem_shift_deg != null ? `Δ${Math.round(e.wind_dir_rem_shift_deg)}°` : "";
         return `
         <tr>
-          <td><strong>${e.event_title}</strong><div class="muted mono">${e.icao} · ${e.kind.toUpperCase()} · ${e.has_t_group ? "T-0.1°C" : "Int °C"}</div></td>
+          <td><strong>${e.event_title}</strong><div class="muted mono">${e.icao} · ${e.kind.toUpperCase()} · ${e.has_t_group ? "T-0.1°C" : "Int °C"} · ${winBadge}</div></td>
           <td class="num mono">${(e.local_now || "").slice(-5)} / ${e.sunset_local || "-"}${e.is_after_sunset ? ' <span class="ok">☾</span>' : ""}</td>
           <td class="num mono">${fmt(e.hours_remaining, 1)}j</td>
           <td class="num mono">${obsExt != null ? fmt(obsExt, 1) + "°" + e.unit : "-"}</td>
           <td class="num mono">${e.latest_temp != null ? fmt(e.latest_temp, 1) + "°" + e.unit : "-"} <span class="muted">(${ageTxt})</span>${staleTag}</td>
           <td class="num mono">${worstFc != null ? fmt(worstFc, 1) + "°" + e.unit : "-"} <span${spreadWarn}>(±${fmt(e.model_spread_c, 1)}°C)</span></td>
-          <td class="num mono">${e.cloud_cover_pct != null ? e.cloud_cover_pct + "%" : "-"} / ${e.wind_kmh != null ? fmt(e.wind_kmh, 0) + " km/j" : "-"}</td>
+          <td class="num mono">${cloudRng} · ${e.wind_kmh != null ? fmt(e.wind_kmh, 0) + "km/j" : "-"}<div class="muted">${pChg} ${wShift}</div></td>
           <td class="num"><a href="${e.url}" target="_blank" style="color:var(--primary)">Buka</a></td>
         </tr>
       `;
