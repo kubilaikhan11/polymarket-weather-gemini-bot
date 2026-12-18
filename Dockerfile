@@ -6,7 +6,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-COPY weather_gemini_bot.py weather_webapp.py webapp_ui.html ./
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY weather_gemini_bot.py poly_autotrader.py weather_webapp.py webapp_ui.html ./
 
 RUN useradd -m appuser && chown -R appuser:appuser /app
 USER appuser

@@ -772,10 +772,21 @@ def collect_weather_intelligence(max_events: int = 40, budget_usd: float = 100.0
             sim_yes = simulate_buy_100(by.get("asks") or [], m, budget=budget_usd, bids_raw=by.get("bids") or [])
             sim_no = simulate_buy_100(bn.get("asks") or [], m, budget=budget_usd, bids_raw=bn.get("bids") or [])
 
+            yes_tid = str(cids[0])
+            no_tid = str(cids[1])
+            is_neg_risk = bool(m.get("negRisk") or ev.get("negRisk"))
+            tick_sz = float(m.get("orderPriceMinTickSize") or 0.01)
+            min_ord_sz = float(m.get("orderMinSize") or 5.0)
+
             brackets_summary.append({
                 "label": label,
                 "lo": lo,
                 "hi": hi,
+                "yes_token_id": yes_tid,
+                "no_token_id": no_tid,
+                "neg_risk": is_neg_risk,
+                "tick_size": tick_sz,
+                "min_order_size": min_ord_sz,
                 "yes_ask": sim_yes["best_ask"],
                 "yes_best_bid": sim_yes["best_bid"],
                 "yes_spread": sim_yes["bid_ask_spread"],
@@ -848,6 +859,7 @@ def collect_weather_intelligence(max_events: int = 40, budget_usd: float = 100.0
                 if ev_usd <= 0.0 or edge_vs_be < 0.8:
                     return
                 actual_alloc_pct = round((sim_alloc["safe_buy_usd"] / budget_usd) * 100.0, 1) if budget_usd > 0 else 0.0
+                exec_tid = yes_tid if side == "BUY YES" else no_tid
                 high_prob_bets.append({
                     "event_title": ev.get("title"),
                     "slug": ev.get("slug"),
@@ -863,6 +875,11 @@ def collect_weather_intelligence(max_events: int = 40, budget_usd: float = 100.0
                     "unit": unit,
                     "bracket": label,
                     "side": side,
+                    "token_id": exec_tid,
+                    "neg_risk": is_neg_risk,
+                    "tick_size": tick_sz,
+                    "min_order_size": min_ord_sz,
+                    "order_key": f"{ev.get('slug')}|{target_date}|{label}|{side}",
                     "lock_type": lock_type,
                     "est_win_prob_pct": prob,
                     "market_price": sim_alloc["best_ask"],
@@ -1450,16 +1467,31 @@ def validate_and_filter_gemini_picks(
             continue
 
         # LOLOS SEMUA 8 GATE! Timpa semua angka finansial dari simulasi CLOB live sesuai alokasi % modal
+        exec_token_id = str(bracket_obj.get(f"{pfx}_token_id") or "")
+        exec_neg_risk = bool(bracket_obj.get("neg_risk", True))
+        exec_tick_size = float(bracket_obj.get("tick_size") or 0.01)
+        exec_min_order_size = float(bracket_obj.get("min_order_size") or 5.0)
+        ev_slug = str(ev.get("slug") or "")
+        ev_target_date = str(ev.get("target_date") or "")
+
         verified.append({
             "rank": len(verified) + 1,
             "event_title": ev.get("event_title"),
+            "slug": ev_slug,
+            "target_date": ev_target_date,
             "url": ev.get("url"),
             "icao": ev.get("icao"),
             "hours_remaining": ev.get("hours_remaining"),
             "bracket": bracket_obj["label"],
             "action": action_norm,
+            "token_id": exec_token_id,
+            "neg_risk": exec_neg_risk,
+            "tick_size": exec_tick_size,
+            "min_order_size": exec_min_order_size,
+            "order_key": f"{ev_slug}|{ev_target_date}|{bracket_obj['label']}|{action_norm}",
             "lock_verified": lock_tag,
             "win_probability_pct": round(ai_prob, 1),
+            "best_ask": round(best_ask, 4),
             "vwap_price": round(safe_vwap, 4),
             "max_limit_price": round(safe_limit, 4),
             "best_bid": round(best_bid, 4),

@@ -27,6 +27,7 @@ import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
 import weather_gemini_bot as wb
+import poly_autotrader as pat
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 wb.load_dotenv_simple(os.path.join(BASE_DIR, ".env"))
@@ -59,6 +60,19 @@ MAX_LOGIN_FAILS = 8
 LOGIN_WINDOW_SEC = 300
 
 _EPHEMERAL_SESSION_SECRET = secrets.token_hex(32)
+
+
+def _sync_daemon_scan_to_cache(result: Dict[str, Any]) -> None:
+    cap = round(float(result.get("budget_usd") or 100.0), 2)
+    evs = int(result.get("events_analyzed") or 35)
+    model = str(result.get("gemini_model") or "gemini-4-carbon")
+    with CACHE_LOCK:
+        CACHE["key"] = (cap, evs, model)
+        CACHE["updated_at"] = time.time()
+        CACHE["data"] = result
+
+
+TRADER = pat.WeatherAutoTrader(on_scan_complete=_sync_daemon_scan_to_cache)
 
 
 def _load_auth_config() -> Tuple[str, str, str]:
@@ -332,10 +346,14 @@ class WeatherWebHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/healthz":
+            st = TRADER.get_status()
             self._send_json(200, {
                 "status": "ok",
                 "gemini_key_configured": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
                 "auth_enabled": AUTH_ENABLED,
+                "daemon_alive": st["daemon_alive"],
+                "bot_mode": st["config"]["mode"],
+                "wallet_connected": st["wallet"]["connected"],
             })
             return
 
@@ -348,6 +366,13 @@ class WeatherWebHandler(http.server.BaseHTTPRequestHandler):
 
         if parsed.path == "/logout":
             self._redirect("/login", code=303, extra_headers=[("Set-Cookie", self._cookie_header("", 0))])
+            return
+
+        if parsed.path == "/api/bot/status":
+            if not self._is_authenticated():
+                self._send_json(401, {"error": "Unauthorized. Silakan login terlebih dahulu."})
+                return
+            self._send_json(200, TRADER.get_status())
             return
 
         if parsed.path == "/api/analyze":
@@ -382,12 +407,83 @@ class WeatherWebHandler(http.server.BaseHTTPRequestHandler):
 
         self._send_json(404, {"error": "Not found"})
 
+    def _read_json_body(self, max_bytes: int = 32768) -> Dict[str, Any]:
+        try:
+            length = min(max_bytes, int(self.headers.get("Content-Length", "0")))
+        except ValueError:
+            length = 0
+        raw = self.rfile.read(length).decode("utf-8", errors="ignore") if length > 0 else ""
+        if not raw.strip():
+            return {}
+        try:
+            obj = json.loads(raw)
+            return obj if isinstance(obj, dict) else {}
+        except Exception:
+            return {}
+
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
 
         if parsed.path == "/logout":
             self._redirect("/login", code=303, extra_headers=[("Set-Cookie", self._cookie_header("", 0))])
             return
+
+        # Endpoint kontrol Auto-Trader 24/7 (SEMUA WAJIB LOGIN!)
+        if parsed.path.startswith("/api/bot/"):
+            if not self._is_authenticated():
+                self._send_json(401, {"error": "Unauthorized. Silakan login terlebih dahulu."})
+                return
+            body = self._read_json_body()
+            try:
+                if parsed.path == "/api/bot/config":
+                    ok, msg = TRADER.update_config(body)
+                    self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "status": TRADER.get_status()})
+                    return
+                if parsed.path == "/api/bot/tick":
+                    res = TRADER.trigger_tick_now()
+                    self._send_json(200, {
+                        "ok": bool(res.get("ok")),
+                        "skipped": bool(res.get("skipped")),
+                        "reason": res.get("reason", ""),
+                        "summary": res.get("summary") or {},
+                        "status": TRADER.get_status(),
+                        "analysis": res.get("result"),
+                    })
+                    return
+                if parsed.path == "/api/bot/manual-buy":
+                    pick = body.get("pick") if isinstance(body.get("pick"), dict) else body
+                    ok, msg, rec = TRADER.execute_pick(pick, source="manual")
+                    self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "order": rec, "status": TRADER.get_status()})
+                    return
+                if parsed.path == "/api/bot/cancel-order":
+                    oid = str(body.get("order_id") or "").strip()
+                    if not oid:
+                        self._send_json(400, {"ok": False, "message": "order_id wajib diisi."})
+                        return
+                    ok, msg = TRADER.cancel_single_order(oid)
+                    self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "status": TRADER.get_status()})
+                    return
+                if parsed.path == "/api/bot/cancel-all":
+                    ok, msg = TRADER.cancel_all_orders(reason="Manual Cancel All")
+                    self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "status": TRADER.get_status()})
+                    return
+                if parsed.path == "/api/bot/kill-switch":
+                    ok, msg = TRADER.activate_kill_switch()
+                    self._send_json(200, {"ok": ok, "message": msg, "status": TRADER.get_status()})
+                    return
+                if parsed.path == "/api/bot/sync-wallet":
+                    ok, msg = TRADER.sync_wallet_now()
+                    self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "status": TRADER.get_status()})
+                    return
+                if parsed.path == "/api/bot/reset-paper":
+                    ok, msg = TRADER.reset_paper_account()
+                    self._send_json(200, {"ok": ok, "message": msg, "status": TRADER.get_status()})
+                    return
+                self._send_json(404, {"error": "Endpoint bot tidak ditemukan."})
+                return
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "message": str(exc), "status": TRADER.get_status()})
+                return
 
         if parsed.path != "/login":
             self._send_json(404, {"error": "Not found"})
@@ -459,13 +555,16 @@ class WeatherWebHandler(http.server.BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    if os.environ.get("BOT_DISABLE_DAEMON", "0") != "1":
+        TRADER.start_daemon()
     port = int(os.environ.get("PORT", "8080"))
     server = http.server.ThreadingHTTPServer(("0.0.0.0", port), WeatherWebHandler)
     has_key = "AKTIF" if os.environ.get("GEMINI_API_KEY", "").strip() else "BELUM DISET"
     auth_state = "AKTIF (Private Login)" if AUTH_ENABLED else "NONAKTIF (Dev Lokal)"
+    w_state = "TERHUBUNG" if TRADER.live_client.connected else "PAPER ONLY"
     print(
-        f"Polymarket Weather + Gemini 4 Carbon WebApp aktif di http://0.0.0.0:{port} | "
-        f"GEMINI_API_KEY: {has_key} | AUTH: {auth_state}",
+        f"Polymarket Weather 24/7 Auto-Trader + WebApp aktif di http://0.0.0.0:{port} | "
+        f"GEMINI_API_KEY: {has_key} | AUTH: {auth_state} | WALLET: {w_state}",
         flush=True,
     )
     server.serve_forever()
