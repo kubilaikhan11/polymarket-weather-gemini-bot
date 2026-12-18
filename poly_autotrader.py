@@ -171,6 +171,7 @@ class LivePolymarketClient:
         self.connected: bool = False
         self.last_error: str = ""
         self.signature_type: int = 1
+        self._funder_address: str = ""
         self.funder_masked: str = "-"
         self.signer_masked: str = "-"
         self.usdc_balance: Optional[float] = None
@@ -183,6 +184,7 @@ class LivePolymarketClient:
         with self._lock:
             creds_cfg = load_wallet_credentials()
             self.signature_type = creds_cfg["signature_type"]
+            self._funder_address = creds_cfg["funder_address"]
             self.funder_masked = _mask_addr(creds_cfg["funder_address"])
 
             if not creds_cfg["private_key"]:
@@ -266,14 +268,28 @@ class LivePolymarketClient:
                 out: List[Dict[str, Any]] = []
                 for page in self.client.list_open_orders():
                     for o in (getattr(page, "items", None) or ()):
+                        ct = getattr(o, "created_at", None)
+                        ct_wib = (
+                            (ct.astimezone(dt.timezone.utc) + dt.timedelta(hours=7)).strftime("%Y-%m-%d %H:%M:%S WIB")
+                            if hasattr(ct, "astimezone") else "-"
+                        )
+                        orig_sz = float(getattr(o, "original_size", 0))
+                        matched_sz = float(getattr(o, "size_matched", 0))
+                        px = float(getattr(o, "price", 0))
                         out.append({
                             "id": str(getattr(o, "id", "")),
+                            "order_id": str(getattr(o, "id", "")),
                             "asset_id": str(getattr(o, "asset_id", "")),
                             "status": str(getattr(o, "status", "LIVE")).upper(),
                             "side": str(getattr(o, "side", "")),
-                            "price": float(getattr(o, "price", 0)),
-                            "original_size": float(getattr(o, "original_size", 0)),
-                            "size_matched": float(getattr(o, "size_matched", 0)),
+                            "outcome": str(getattr(o, "outcome", "")),
+                            "order_type": str(getattr(o, "order_type", "GTC")),
+                            "price": round(px, 4),
+                            "original_size": round(orig_sz, 4),
+                            "size_matched": round(matched_sz, 4),
+                            "remaining_usd": round(max(0.0, orig_sz - matched_sz) * px, 2),
+                            "created_at_wib": ct_wib,
+                            "source": "CLOB_LIVE",
                         })
                     if len(out) >= 100:
                         break
@@ -306,6 +322,196 @@ class LivePolymarketClient:
             except Exception as exc:
                 self.last_error = f"Gagal tarik trades: {str(exc)[:150]}"
                 return []
+
+    def get_portfolio_snapshot(self) -> Dict[str, Any]:
+        """
+        Tarik seluruh posisi aktif (dengan PnL sementara), posisi tertutup (PnL terealisasi),
+        open orders CLOB, dan riwayat aktivitas akun langsung dari Polymarket Data API v2.
+        """
+        with self._lock:
+            if not self.connected or self.client is None:
+                return {
+                    "connected": False,
+                    "active_positions": [],
+                    "closed_positions": [],
+                    "clob_open_orders": [],
+                    "activities": [],
+                    "pnl_summary": {
+                        "unrealized_pnl_usd": 0.0,
+                        "unrealized_pnl_pct": 0.0,
+                        "realized_pnl_usd": 0.0,
+                        "cumulative_pnl_usd": 0.0,
+                        "cumulative_pnl_pct": 0.0,
+                        "active_cost_usd": 0.0,
+                        "active_value_usd": 0.0,
+                        "total_cost_all_usd": 0.0,
+                        "cash_balance_usd": 0.0,
+                        "total_equity_usd": 0.0,
+                        "active_count": 0,
+                        "closed_count": 0,
+                        "redeemable_count": 0,
+                    },
+                    "updated_at_wib": _wib_now_str(),
+                }
+
+            self._refresh_balance_unlocked()
+            user_addr = self._funder_address or None
+
+            active_positions: List[Dict[str, Any]] = []
+            closed_positions: List[Dict[str, Any]] = []
+            try:
+                for page in self.client.list_positions(user=user_addr, full_history=True, page_size=100):
+                    for p in (getattr(page, "items", None) or ()):
+                        st_raw = getattr(p, "status", "OPEN")
+                        st_str = str(getattr(st_raw, "value", st_raw)).upper()
+                        cur_sz = float(getattr(p, "current_size", 0) or 0)
+                        tot_sz = float(getattr(p, "total_size", 0) or 0)
+                        avg_px = float(getattr(p, "avg_price", 0) or 0)
+                        cur_px = float(getattr(p, "current_price", 0) or 0)
+                        cost_u = float(getattr(p, "total_cost_usdc", 0) or getattr(p, "entry_cost_usdc", 0) or 0)
+                        cur_val = float(getattr(p, "current_value", 0) or 0)
+                        unr = float(getattr(p, "unrealized_pnl", 0) or 0)
+                        real = float(getattr(p, "realized_pnl", 0) or 0)
+                        tot_pnl = float(getattr(p, "total_pnl", 0) or (unr + real))
+                        pct_pnl = float(getattr(p, "percent_pnl", 0) or 0)
+                        ev_slug = str(getattr(p, "event_slug", "") or getattr(p, "slug", "") or "")
+                        fe = getattr(p, "first_entry_at", None)
+                        fe_wib = (
+                            (fe.astimezone(dt.timezone.utc) + dt.timedelta(hours=7)).strftime("%Y-%m-%d %H:%M WIB")
+                            if hasattr(fe, "astimezone") else "-"
+                        )
+                        row = {
+                            "title": str(getattr(p, "title", "") or "Unknown Market"),
+                            "outcome": str(getattr(p, "outcome", "") or "-"),
+                            "status": st_str,
+                            "redeemable": bool(getattr(p, "redeemable", False)),
+                            "url": f"https://polymarket.com/event/{ev_slug}" if ev_slug else "https://polymarket.com",
+                            "asset_id": str(getattr(p, "asset_id", "") or ""),
+                            "current_size": round(cur_sz, 4),
+                            "total_size": round(tot_sz, 4),
+                            "avg_price": round(avg_px, 4),
+                            "current_price": round(cur_px, 4),
+                            "cost_usd": round(cost_u, 4),
+                            "current_value_usd": round(cur_val, 4),
+                            "unrealized_pnl_usd": round(unr, 4),
+                            "realized_pnl_usd": round(real, 4),
+                            "total_pnl_usd": round(tot_pnl, 4),
+                            "percent_pnl": round(pct_pnl, 2),
+                            "end_date": str(getattr(p, "end_date", "") or ""),
+                            "entry_at_wib": fe_wib,
+                        }
+                        if st_str in ("OPEN", "REDEEMABLE", "MERGEABLE") and cur_sz > 0.0001:
+                            active_positions.append(row)
+                        else:
+                            closed_positions.append(row)
+                    if len(active_positions) + len(closed_positions) >= 200:
+                        break
+            except Exception as exc:
+                self.last_error = f"Gagal tarik posisi: {str(exc)[:140]}"
+
+            activities: List[Dict[str, Any]] = []
+            try:
+                for page in self.client.list_activity(user=user_addr, page_size=50):
+                    for a in (getattr(page, "items", None) or ()):
+                        tp_raw = getattr(a, "type", "ACTIVITY")
+                        tp_str = str(getattr(tp_raw, "value", tp_raw)).upper()
+                        ts_obj = getattr(a, "timestamp", None)
+                        ts_wib = (
+                            (ts_obj.astimezone(dt.timezone.utc) + dt.timedelta(hours=7)).strftime("%Y-%m-%d %H:%M:%S WIB")
+                            if hasattr(ts_obj, "astimezone") else "-"
+                        )
+                        ev_slug = str(getattr(a, "event_slug", "") or getattr(a, "slug", "") or "")
+                        txh = str(getattr(a, "transaction_hash", "") or "")
+                        activities.append({
+                            "type": tp_str,
+                            "side": str(getattr(a, "side", "") or "-"),
+                            "title": str(getattr(a, "title", "") or tp_str),
+                            "outcome": str(getattr(a, "outcome", "") or "-"),
+                            "shares": round(float(getattr(a, "shares", 0) or 0), 4),
+                            "price": round(float(getattr(a, "price", 0) or 0), 4),
+                            "amount_usd": round(float(getattr(a, "amount", 0) or 0), 4),
+                            "ts_wib": ts_wib,
+                            "url": f"https://polymarket.com/event/{ev_slug}" if ev_slug else "",
+                            "tx_hash": txh,
+                            "tx_url": f"https://polygonscan.com/tx/{txh}" if txh else "",
+                        })
+                    if len(activities) >= 50:
+                        break
+            except Exception as exc:
+                self.last_error = f"Gagal tarik riwayat aktivitas: {str(exc)[:140]}"
+
+            # Tarik open orders langsung tanpa deadlock (akses self.client langsung di dalam self._lock)
+            clob_open: List[Dict[str, Any]] = []
+            try:
+                for page in self.client.list_open_orders():
+                    for o in (getattr(page, "items", None) or ()):
+                        ct = getattr(o, "created_at", None)
+                        ct_wib = (
+                            (ct.astimezone(dt.timezone.utc) + dt.timedelta(hours=7)).strftime("%Y-%m-%d %H:%M:%S WIB")
+                            if hasattr(ct, "astimezone") else "-"
+                        )
+                        orig_sz = float(getattr(o, "original_size", 0))
+                        matched_sz = float(getattr(o, "size_matched", 0))
+                        px = float(getattr(o, "price", 0))
+                        clob_open.append({
+                            "id": str(getattr(o, "id", "")),
+                            "order_id": str(getattr(o, "id", "")),
+                            "asset_id": str(getattr(o, "asset_id", "")),
+                            "status": str(getattr(o, "status", "LIVE")).upper(),
+                            "side": str(getattr(o, "side", "")),
+                            "outcome": str(getattr(o, "outcome", "")),
+                            "order_type": str(getattr(o, "order_type", "GTC")),
+                            "price": round(px, 4),
+                            "original_size": round(orig_sz, 4),
+                            "size_matched": round(matched_sz, 4),
+                            "remaining_usd": round(max(0.0, orig_sz - matched_sz) * px, 2),
+                            "created_at_wib": ct_wib,
+                            "source": "CLOB_LIVE",
+                        })
+                    if len(clob_open) >= 100:
+                        break
+            except Exception:
+                pass
+
+            active_cost = round(sum(x["cost_usd"] for x in active_positions), 4)
+            active_val = round(sum(x["current_value_usd"] for x in active_positions), 4)
+            unr_total = round(sum(x["unrealized_pnl_usd"] for x in active_positions), 4)
+            real_total = round(
+                sum(x["realized_pnl_usd"] for x in active_positions)
+                + sum(x["realized_pnl_usd"] for x in closed_positions),
+                4,
+            )
+            cum_pnl = round(unr_total + real_total, 4)
+            tot_cost_all = round(active_cost + sum(x["cost_usd"] for x in closed_positions), 4)
+            unr_pct = round((unr_total / active_cost) * 100.0, 2) if active_cost > 0 else 0.0
+            cum_pct = round((cum_pnl / tot_cost_all) * 100.0, 2) if tot_cost_all > 0 else 0.0
+            cash_bal = round(float(self.usdc_balance or 0.0), 4)
+            tot_eq = round(cash_bal + active_val, 4)
+            redeem_cnt = sum(1 for x in active_positions if x["redeemable"])
+
+            return {
+                "connected": True,
+                "active_positions": active_positions,
+                "closed_positions": closed_positions,
+                "clob_open_orders": clob_open,
+                "activities": activities,
+                "pnl_summary": {
+                    "unrealized_pnl_usd": unr_total,
+                    "unrealized_pnl_pct": unr_pct,
+                    "realized_pnl_usd": real_total,
+                    "cumulative_pnl_usd": cum_pnl,
+                    "cumulative_pnl_pct": cum_pct,
+                    "active_cost_usd": active_cost,
+                    "active_value_usd": active_val,
+                    "total_cost_all_usd": tot_cost_all,
+                    "cash_balance_usd": cash_bal,
+                    "total_equity_usd": tot_eq,
+                    "active_count": len(active_positions),
+                    "closed_count": len(closed_positions),
+                    "redeemable_count": redeem_cnt,
+                },
+                "updated_at_wib": _wib_now_str(),
+            }
 
     def place_buy_order(
         self,
@@ -1074,6 +1280,36 @@ class WeatherAutoTrader:
             self._save_state()
             return True, f"Saldo PAPER di-reset ke ${cap:.2f}."
 
+    def get_portfolio(self, force: bool = False) -> Dict[str, Any]:
+        """Ambil snapshot Posisi Aktif (PnL Sementara), Open Orders, History, dan PnL Kumulatif (cache 20s)."""
+        now = time.time()
+        cached = getattr(self, "_portfolio_cache", None)
+        cached_ts = getattr(self, "_portfolio_cache_ts", 0.0)
+        if not force and cached is not None and (now - cached_ts) < 20.0:
+            snap = dict(cached)
+        else:
+            snap = self.live_client.get_portfolio_snapshot()
+            self._portfolio_cache = snap
+            self._portfolio_cache_ts = time.time()
+
+        # Gabungkan open orders CLOB live + open orders lokal (PAPER) tanpa duplikat ID
+        with self._lock:
+            seen_ids = {str(o.get("order_id") or o.get("id")) for o in snap.get("clob_open_orders", [])}
+            combined_open = list(snap.get("clob_open_orders", []))
+            for o in self.open_orders:
+                oid = str(o.get("order_id") or "")
+                if oid and oid not in seen_ids:
+                    combined_open.append(dict(o))
+                    seen_ids.add(oid)
+            bot_hist = list(self.trade_history[:50])
+
+        out = dict(snap)
+        out["combined_open_orders"] = combined_open
+        out["bot_trade_history"] = bot_hist
+        out["paper_balance_usd"] = round(self.paper_balance_usd, 2)
+        out["mode"] = self.config.get("mode", "paper")
+        return out
+
     def sync_wallet_now(self) -> Tuple[bool, str]:
         self.geoblock = check_polymarket_geoblock()
         creds = load_wallet_credentials()
@@ -1082,6 +1318,7 @@ class WeatherAutoTrader:
         ok, msg = self.live_client.connect()
         if ok:
             self._sync_clob_anti_double_buy()
+            self.get_portfolio(force=True)
             pv_txt = f" (+ posisi ${self.live_client.portfolio_value:.2f})" if self.live_client.portfolio_value else ""
             self._log("INFO", f"Sync wallet berhasil: saldo ${self.live_client.usdc_balance or 0:.2f} pUSD{pv_txt}")
         else:
@@ -1089,6 +1326,27 @@ class WeatherAutoTrader:
         return ok, msg
 
     def get_status(self) -> Dict[str, Any]:
+        port = getattr(self, "_portfolio_cache", None)
+        if port is None and self.live_client.connected:
+            try:
+                port = self.get_portfolio(force=False)
+            except Exception:
+                port = None
+        pnl_sum = (port or {}).get("pnl_summary") or {
+            "unrealized_pnl_usd": 0.0,
+            "unrealized_pnl_pct": 0.0,
+            "realized_pnl_usd": 0.0,
+            "cumulative_pnl_usd": 0.0,
+            "cumulative_pnl_pct": 0.0,
+            "active_cost_usd": 0.0,
+            "active_value_usd": float(self.live_client.portfolio_value or 0.0),
+            "total_cost_all_usd": 0.0,
+            "cash_balance_usd": float(self.live_client.usdc_balance or 0.0),
+            "total_equity_usd": float(self.live_client.usdc_balance or 0.0) + float(self.live_client.portfolio_value or 0.0),
+            "active_count": 0,
+            "closed_count": 0,
+            "redeemable_count": 0,
+        }
         with self._lock:
             next_in = max(0, int(round(self.next_tick_epoch - time.time()))) if self.next_tick_epoch > 0 else 0
             creds = load_wallet_credentials()
@@ -1114,6 +1372,7 @@ class WeatherAutoTrader:
                     "last_balance_sync_utc": self.live_client.last_balance_sync_utc,
                     "last_error": self.live_client.last_error,
                 },
+                "pnl_summary": pnl_sum,
                 "geoblock": dict(self.geoblock),
                 "paper_balance_usd": round(self.paper_balance_usd, 2),
                 "current_exposure_usd": self._current_open_exposure_usd(),

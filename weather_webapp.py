@@ -375,6 +375,18 @@ class WeatherWebHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, TRADER.get_status())
             return
 
+        if parsed.path == "/api/bot/portfolio":
+            if not self._is_authenticated():
+                self._send_json(401, {"error": "Unauthorized. Silakan login terlebih dahulu."})
+                return
+            qs = urllib.parse.parse_qs(parsed.query)
+            force = qs.get("force", ["0"])[0] == "1"
+            try:
+                self._send_json(200, TRADER.get_portfolio(force=force))
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+            return
+
         if parsed.path == "/api/analyze":
             if not self._is_authenticated():
                 self._send_json(401, {"error": "Unauthorized. Silakan login terlebih dahulu."})

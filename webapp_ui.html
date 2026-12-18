@@ -131,6 +131,31 @@
     .log-row { padding: 3px 0; border-bottom: 1px dashed var(--border); }
     .log-row:last-child { border-bottom: none; }
     .toast { font-size: 12.5px; margin-top: 8px; padding: 8px 12px; border-radius: 8px; background: var(--surface); border-left: 3px solid var(--primary); display: none; }
+    .tabs {
+      display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 16px;
+      border-bottom: 1.5px solid var(--border); padding-bottom: 10px;
+    }
+    .tab-btn {
+      background: var(--card); color: var(--muted); border: 1px solid var(--border);
+      border-radius: 9px; padding: 8px 14px; font-weight: 700; font-size: 13px; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 7px; transition: all 0.12s ease;
+    }
+    .tab-btn:hover { color: var(--fg); border-color: var(--primary); }
+    .tab-btn.active {
+      background: var(--primary); color: var(--primary-fg); border-color: var(--primary);
+    }
+    .tab-badge {
+      display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px;
+      background: rgba(127, 127, 127, 0.18); font-variant-numeric: tabular-nums;
+    }
+    .tab-btn.active .tab-badge { background: rgba(255, 255, 255, 0.24); color: var(--primary-fg); }
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+    .pnl-hero { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .pnl-card {
+      background: var(--card); border: 1.5px solid var(--border); border-radius: 12px; padding: 14px 16px;
+    }
+    .pnl-val { font-size: 22px; font-weight: 800; margin-top: 4px; letter-spacing: -0.02em; }
   </style>
 </head>
 <body>
@@ -169,136 +194,317 @@
       </div>
     </header>
 
-    <!-- PUSAT KENDALI AUTO-TRADER 24/7 -->
-    <section id="trader-panel" class="card" style="border-width:1.5px">
-      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;border-bottom:1px solid var(--border);padding-bottom:10px;margin-bottom:12px">
-        <div>
-          <h2 style="margin:0 0 4px">Pusat Kendali Auto-Trader 24/7 (Cloud Run Always-On)</h2>
-          <div id="bot-subline" class="muted mono">Memuat status daemon 24/7 &amp; koneksi wallet Polymarket...</div>
-        </div>
-        <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+    <!-- RINGKASAN HALAMAN MUKA: PNL KUMULATIF, PNL SEMENTARA, EKUITAS & STATUS -->
+    <section class="pnl-hero" aria-label="Ringkasan PnL dan Ekuitas">
+      <div class="pnl-card">
+        <div class="muted">PnL Kumulatif (Total Akun)</div>
+        <div id="hero-cum-pnl" class="pnl-val mono">-</div>
+        <div id="hero-cum-sub" class="muted mono">Terealisasi: - · Tertutup: 0</div>
+      </div>
+      <div class="pnl-card">
+        <div class="muted">PnL Sementara (Posisi Aktif)</div>
+        <div id="hero-unr-pnl" class="pnl-val mono">-</div>
+        <div id="hero-unr-sub" class="muted mono">0 posisi aktif · Nilai - vs Modal -</div>
+      </div>
+      <div class="pnl-card">
+        <div class="muted">Total Ekuitas &amp; Saldo pUSD</div>
+        <div id="hero-equity" class="pnl-val mono">-</div>
+        <div id="hero-equity-sub" class="muted mono">Tunai pUSD: - · Posisi: -</div>
+      </div>
+      <div class="pnl-card">
+        <div class="muted">Status Auto-Trader 24/7</div>
+        <div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:6px">
           <span id="pill-mode" class="pill paper">MODE: PAPER</span>
           <span id="pill-daemon" class="pill">DAEMON: ...</span>
           <span id="pill-wallet" class="pill">WALLET: ...</span>
           <span id="pill-geo" class="pill">GEO: ...</span>
         </div>
       </div>
-
-      <div class="grid4" style="margin-bottom:12px">
-        <div class="mini">
-          <div class="muted">Saldo Tersedia (Live / Paper)</div>
-          <div id="bot-bal" class="stat-val mono">-</div>
-          <div id="bot-bal-sub" class="muted">-</div>
-        </div>
-        <div class="mini">
-          <div class="muted">Eksposur Aktif &amp; Transaksi Hari Ini</div>
-          <div id="bot-exp" class="stat-val mono">-</div>
-          <div id="bot-exp-sub" class="muted">Anti-Double-Buy Aktif</div>
-        </div>
-        <div class="mini">
-          <div class="muted">Siklus Server 24/7</div>
-          <div id="bot-tick" class="stat-val mono">-</div>
-          <div id="bot-tick-sub" class="muted">-</div>
-        </div>
-        <div class="mini">
-          <div class="muted">Gaya Eksekusi Order</div>
-          <div id="bot-style-lbl" class="stat-val" style="font-size:15px">-</div>
-          <div class="muted">Auto-Cancel order menggantung 15m</div>
-        </div>
-      </div>
-
-      <div class="bot-bar">
-        <button id="btn-bot-toggle" class="primary" type="button">Jeda Auto-Trade 24/7</button>
-        <button id="btn-bot-mode" class="warn-btn" type="button">Aktifkan Mode LIVE</button>
-        <label class="muted">Gaya Order:
-          <select id="sel-order-style">
-            <option value="limit_instant">Limit Instant (&le; Max Limit)</option>
-            <option value="maker_post_only">Maker Post-Only (0% Fee)</option>
-          </select>
-        </label>
-        <label class="muted">Maks Eksposur (%):
-          <input id="inp-max-exp" type="number" min="10" max="95" step="5" value="80" style="width:64px" />
-        </label>
-        <label class="muted">Interval (mnt):
-          <input id="inp-interval-min" type="number" min="2" max="30" step="1" value="5" style="width:58px" />
-        </label>
-        <button id="btn-bot-save" class="secondary" type="button">Simpan Pengaturan</button>
-        <button id="btn-bot-tick" class="secondary" type="button">Jalankan 1 Siklus Sekarang</button>
-        <button id="btn-bot-sync" class="secondary" type="button">Sync Wallet</button>
-        <button id="btn-bot-cancel-all" class="secondary" type="button">Cancel Semua Order</button>
-        <button id="btn-bot-reset-paper" class="secondary" type="button">Reset Paper</button>
-        <button id="btn-bot-kill" class="danger" type="button">KILL SWITCH</button>
-      </div>
-      <div id="bot-toast" class="toast"></div>
-
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;margin-top:12px">
-        <div>
-          <div style="font-weight:700;font-size:13px;margin-bottom:6px">Open Orders &amp; Riwayat Transaksi (<span id="bot-orders-cnt">0</span> open / <span id="bot-hist-cnt">0</span> riwayat)</div>
-          <div id="bot-orders-box" class="log-box">Belum ada order aktif atau transaksi.</div>
-        </div>
-        <div>
-          <div style="font-weight:700;font-size:13px;margin-bottom:6px">Log Aktivitas Bot 24/7 (WIB)</div>
-          <div id="bot-logs-box" class="log-box mono">Memuat log...</div>
-        </div>
-      </div>
     </section>
 
-    <section class="grid4">
-      <div class="card" style="margin:0">
-        <div class="muted">Status Gemini API</div>
-        <div id="kpi-gemini" class="stat-val">Menunggu...</div>
-        <div id="kpi-model" class="muted">-</div>
-      </div>
-      <div class="card" style="margin:0">
-        <div class="muted">Event Cuaca &lt;24 Jam</div>
-        <div id="kpi-events" class="stat-val mono">-</div>
-        <div id="kpi-time" class="muted">-</div>
-      </div>
-      <div class="card" style="margin:0">
-        <div class="muted">Lolos 8-Gate &ge;98,5%</div>
-        <div id="kpi-picks" class="stat-val mono ok">-</div>
-        <div id="kpi-rej" class="muted">Sizing 15–40% · Likuiditas 2 Arah</div>
-      </div>
-      <div class="card" style="margin:0">
-        <div class="muted">Detektor Lock-In Fisika</div>
-        <div id="kpi-det" class="stat-val mono">-</div>
-        <div class="muted">METAR + Ensemble + Bid/Ask Guard</div>
-      </div>
-    </section>
+    <!-- NAVIGASI 4 TAB UTAMA -->
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn active" type="button" data-tab="tab-radar" onclick="switchTab('tab-radar')">
+        Radar &amp; Kendali 24/7
+      </button>
+      <button class="tab-btn" type="button" data-tab="tab-positions" onclick="switchTab('tab-positions')">
+        Posisi Aktif <span id="badge-pos" class="tab-badge">0</span>
+      </button>
+      <button class="tab-btn" type="button" data-tab="tab-orders" onclick="switchTab('tab-orders')">
+        Open Orders <span id="badge-ord" class="tab-badge">0</span>
+      </button>
+      <button class="tab-btn" type="button" data-tab="tab-history" onclick="switchTab('tab-history')">
+        History <span id="badge-hist" class="tab-badge">0</span>
+      </button>
+    </nav>
 
-    <section id="gemini-section" class="card">
-      <h2>Saran Pembelian Terverifikasi — Gemini 4 + 8-Gate Firewall (Sizing &amp; Likuiditas)</h2>
-      <div id="gemini-summary" class="banner">Sedang menarik data METAR resmi, Ensemble 3 Model (ECMWF + GFS + Best Match), orderbook Bid/Ask CLOB, lalu diaudit oleh Gemini 4 Carbon...</div>
-      <div id="gemini-picks"></div>
-      <div id="gemini-rejected"></div>
-    </section>
+    <!-- ==================== TAB 1: RADAR & KENDALI 24/7 ==================== -->
+    <div id="tab-radar" class="tab-pane active">
+      <section id="trader-panel" class="card" style="border-width:1.5px">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;border-bottom:1px solid var(--border);padding-bottom:10px;margin-bottom:12px">
+          <div>
+            <h2 style="margin:0 0 4px">Pusat Kendali Auto-Trader 24/7 (Cloud Run Always-On)</h2>
+            <div id="bot-subline" class="muted mono">Memuat status daemon 24/7 &amp; koneksi wallet Polymarket...</div>
+          </div>
+          <div class="muted mono" id="hero-port-updated">Sync portofolio: -</div>
+        </div>
 
-    <section id="detector-section" class="card">
-      <h2>Detektor Lock-In Meteorologi (&ge;98,5% &amp; +EV Terverifikasi)</h2>
-      <div id="detector-list" class="muted">Memuat...</div>
-    </section>
+        <div class="grid4" style="margin-bottom:12px">
+          <div class="mini">
+            <div class="muted">Saldo Tersedia (Live / Paper)</div>
+            <div id="bot-bal" class="stat-val mono">-</div>
+            <div id="bot-bal-sub" class="muted">-</div>
+          </div>
+          <div class="mini">
+            <div class="muted">Eksposur Aktif &amp; Transaksi Hari Ini</div>
+            <div id="bot-exp" class="stat-val mono">-</div>
+            <div id="bot-exp-sub" class="muted">Anti-Double-Buy Aktif</div>
+          </div>
+          <div class="mini">
+            <div class="muted">Siklus Server 24/7</div>
+            <div id="bot-tick" class="stat-val mono">-</div>
+            <div id="bot-tick-sub" class="muted">-</div>
+          </div>
+          <div class="mini">
+            <div class="muted">Gaya Eksekusi Order</div>
+            <div id="bot-style-lbl" class="stat-val" style="font-size:15px">-</div>
+            <div class="muted">Auto-Cancel order menggantung 15m</div>
+          </div>
+        </div>
 
-    <section class="card">
-      <h2>Semua Market Cuaca Aktif (&lt; 24 Jam)</h2>
-      <p class="muted" style="margin-top:0">Diurutkan berdasarkan waktu resolusi tercepat. Spread &gt; 2,2&deg;C menandakan model ECMWF &amp; GFS belum sepakat (berisiko).</p>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Kota &amp; Event (ICAO)</th>
-              <th class="num">Lokal / Sunset</th>
-              <th class="num">Sisa</th>
-              <th class="num">METAR Ekstrem</th>
-              <th class="num">Terbaru (Umur)</th>
-              <th class="num">Worst 3-Model (Spread)</th>
-              <th class="num">Awan / Angin</th>
-              <th class="num">Aksi</th>
-            </tr>
-          </thead>
-          <tbody id="cities-body"></tbody>
-        </table>
-      </div>
-    </section>
+        <div class="bot-bar">
+          <button id="btn-bot-toggle" class="primary" type="button">Jeda Auto-Trade 24/7</button>
+          <button id="btn-bot-mode" class="warn-btn" type="button">Aktifkan Mode LIVE</button>
+          <label class="muted">Gaya Order:
+            <select id="sel-order-style">
+              <option value="limit_instant">Limit Instant (&le; Max Limit)</option>
+              <option value="maker_post_only">Maker Post-Only (0% Fee)</option>
+            </select>
+          </label>
+          <label class="muted">Maks Eksposur (%):
+            <input id="inp-max-exp" type="number" min="10" max="95" step="5" value="80" style="width:64px" />
+          </label>
+          <label class="muted">Interval (mnt):
+            <input id="inp-interval-min" type="number" min="2" max="30" step="1" value="5" style="width:58px" />
+          </label>
+          <button id="btn-bot-save" class="secondary" type="button">Simpan Pengaturan</button>
+          <button id="btn-bot-tick" class="secondary" type="button">Jalankan 1 Siklus Sekarang</button>
+          <button id="btn-bot-sync" class="secondary" type="button">Sync Wallet</button>
+          <button id="btn-bot-cancel-all" class="secondary" type="button">Cancel Semua Order</button>
+          <button id="btn-bot-reset-paper" class="secondary" type="button">Reset Paper</button>
+          <button id="btn-bot-kill" class="danger" type="button">KILL SWITCH</button>
+        </div>
+        <div id="bot-toast" class="toast"></div>
+
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;margin-top:12px">
+          <div>
+            <div style="font-weight:700;font-size:13px;margin-bottom:6px">Ringkasan Order Bot Lokal (<span id="bot-orders-cnt">0</span> open / <span id="bot-hist-cnt">0</span> riwayat)</div>
+            <div id="bot-orders-box" class="log-box">Belum ada order aktif atau transaksi.</div>
+          </div>
+          <div>
+            <div style="font-weight:700;font-size:13px;margin-bottom:6px">Log Aktivitas Bot 24/7 (WIB)</div>
+            <div id="bot-logs-box" class="log-box mono">Memuat log...</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="grid4">
+        <div class="card" style="margin:0">
+          <div class="muted">Status Gemini API</div>
+          <div id="kpi-gemini" class="stat-val">Menunggu...</div>
+          <div id="kpi-model" class="muted">-</div>
+        </div>
+        <div class="card" style="margin:0">
+          <div class="muted">Event Cuaca &lt;24 Jam</div>
+          <div id="kpi-events" class="stat-val mono">-</div>
+          <div id="kpi-time" class="muted">-</div>
+        </div>
+        <div class="card" style="margin:0">
+          <div class="muted">Lolos 8-Gate &ge;98,5%</div>
+          <div id="kpi-picks" class="stat-val mono ok">-</div>
+          <div id="kpi-rej" class="muted">Sizing 15–40% · Likuiditas 2 Arah</div>
+        </div>
+        <div class="card" style="margin:0">
+          <div class="muted">Detektor Lock-In Fisika</div>
+          <div id="kpi-det" class="stat-val mono">-</div>
+          <div class="muted">METAR + Ensemble + Bid/Ask Guard</div>
+        </div>
+      </section>
+
+      <section id="gemini-section" class="card">
+        <h2>Saran Pembelian Terverifikasi — Gemini 4 + 8-Gate Firewall (Sizing &amp; Likuiditas)</h2>
+        <div id="gemini-summary" class="banner">Sedang menarik data METAR resmi, Ensemble 3 Model (ECMWF + GFS + Best Match), orderbook Bid/Ask CLOB, lalu diaudit oleh Gemini 4 Carbon...</div>
+        <div id="gemini-picks"></div>
+        <div id="gemini-rejected"></div>
+      </section>
+
+      <section id="detector-section" class="card">
+        <h2>Detektor Lock-In Meteorologi (&ge;98,5% &amp; +EV Terverifikasi)</h2>
+        <div id="detector-list" class="muted">Memuat...</div>
+      </section>
+
+      <section class="card">
+        <h2>Semua Market Cuaca Aktif (&lt; 24 Jam)</h2>
+        <p class="muted" style="margin-top:0">Diurutkan berdasarkan waktu resolusi tercepat. Spread &gt; 2,2&deg;C menandakan model ECMWF &amp; GFS belum sepakat (berisiko).</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Kota &amp; Event (ICAO)</th>
+                <th class="num">Lokal / Sunset</th>
+                <th class="num">Sisa</th>
+                <th class="num">METAR Ekstrem</th>
+                <th class="num">Terbaru (Umur)</th>
+                <th class="num">Worst 3-Model (Spread)</th>
+                <th class="num">Awan / Angin</th>
+                <th class="num">Aksi</th>
+              </tr>
+            </thead>
+            <tbody id="cities-body"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <!-- ==================== TAB 2: POSISI AKTIF (OPEN POSITIONS + PNL SEMENTARA) ==================== -->
+    <div id="tab-positions" class="tab-pane">
+      <section class="card">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px">
+          <div>
+            <h2 style="margin:0 0 4px">Posisi Aktif &amp; PnL Sementara (Live Polymarket)</h2>
+            <div class="muted">Semua posisi terbuka (termasuk pembelian bot 24/7 maupun manual di Polymarket) beserta harga pasar dan PnL sementara real-time.</div>
+          </div>
+          <button class="secondary" type="button" onclick="loadPortfolio(true)">Refresh Posisi Live</button>
+        </div>
+
+        <div class="grid4" style="margin-bottom:14px">
+          <div class="mini">
+            <div class="muted">Total Modal Posisi Aktif</div>
+            <div id="pos-sum-cost" class="stat-val mono">-</div>
+          </div>
+          <div class="mini">
+            <div class="muted">Nilai Pasar Sekarang</div>
+            <div id="pos-sum-val" class="stat-val mono">-</div>
+          </div>
+          <div class="mini">
+            <div class="muted">PnL Sementara (Unrealized)</div>
+            <div id="pos-sum-unr" class="stat-val mono">-</div>
+          </div>
+          <div class="mini">
+            <div class="muted">Siap Klaim (Redeemable)</div>
+            <div id="pos-sum-red" class="stat-val mono">-</div>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Market &amp; Outcome</th>
+                <th class="num">Status</th>
+                <th class="num">Shares</th>
+                <th class="num">Avg Beli</th>
+                <th class="num">Harga Kini</th>
+                <th class="num">Modal ($)</th>
+                <th class="num">Nilai Kini ($)</th>
+                <th class="num">PnL Sementara</th>
+                <th class="num">Aksi</th>
+              </tr>
+            </thead>
+            <tbody id="positions-body">
+              <tr><td colspan="9" class="muted">Memuat posisi aktif dari Polymarket...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <!-- ==================== TAB 3: OPEN ORDERS ==================== -->
+    <div id="tab-orders" class="tab-pane">
+      <section class="card">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px">
+          <div>
+            <h2 style="margin:0 0 4px">Open Orders (Antrian Limit Order Aktif)</h2>
+            <div class="muted">Antrian order yang masih terbuka di Polymarket CLOB (LIVE) maupun simulasi (PAPER). Order bot yang menggantung &gt;15 menit akan dibatalkan otomatis.</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="secondary" type="button" onclick="loadPortfolio(true)">Refresh Orders</button>
+            <button class="danger sm" type="button" onclick="document.getElementById('btn-bot-cancel-all').click()">Cancel Semua Order</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Sumber &amp; Order ID</th>
+                <th>Side / Market</th>
+                <th class="num">Harga Limit</th>
+                <th class="num">Terisi / Total</th>
+                <th class="num">Sisa Nilai ($)</th>
+                <th class="num">Waktu (WIB)</th>
+                <th class="num">Aksi</th>
+              </tr>
+            </thead>
+            <tbody id="open-orders-body">
+              <tr><td colspan="7" class="muted">Memuat antrian open orders...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <!-- ==================== TAB 4: HISTORY ==================== -->
+    <div id="tab-history" class="tab-pane">
+      <section class="card">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px">
+          <div>
+            <h2 style="margin:0 0 4px">Riwayat Transaksi &amp; Aktivitas Polymarket</h2>
+            <div class="muted">Data langsung dari Polymarket Data API v2 (pembelian, penjualan, klaim menang/redeem, deposit, rebate).</div>
+          </div>
+          <button class="secondary" type="button" onclick="loadPortfolio(true)">Refresh History</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Waktu (WIB)</th>
+                <th>Tipe / Side</th>
+                <th>Market &amp; Outcome</th>
+                <th class="num">Shares</th>
+                <th class="num">Harga</th>
+                <th class="num">Nominal ($)</th>
+                <th class="num">Bukti On-Chain</th>
+              </tr>
+            </thead>
+            <tbody id="history-act-body">
+              <tr><td colspan="7" class="muted">Memuat riwayat transaksi...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Posisi Selesai (Closed / Realized PnL) &amp; Riwayat Order Bot</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Market &amp; Outcome</th>
+                <th class="num">Status</th>
+                <th class="num">Shares</th>
+                <th class="num">Avg Beli</th>
+                <th class="num">Modal ($)</th>
+                <th class="num">Realized PnL</th>
+                <th class="num">Waktu Entry</th>
+              </tr>
+            </thead>
+            <tbody id="history-closed-body">
+              <tr><td colspan="7" class="muted">Belum ada posisi selesai (closed).</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
   </div>
 
   <script>
@@ -762,27 +968,214 @@
     document.getElementById("btn-bot-tick").addEventListener("click", async () => {
       showToast("Menjalankan 1 siklus scan + evaluasi 8-Gate + auto-trader...");
       await botPost("/api/bot/tick", {});
+      loadPortfolio(true);
     });
 
     document.getElementById("btn-bot-sync").addEventListener("click", async () => {
-      showToast("Menyinkronkan saldo USDC.e & open orders dari Polymarket CLOB...");
+      showToast("Menyinkronkan saldo pUSD, posisi aktif & open orders dari Polymarket...");
       await botPost("/api/bot/sync-wallet", {});
+      loadPortfolio(true);
     });
 
     document.getElementById("btn-bot-cancel-all").addEventListener("click", async () => {
       if (!confirm("Batalkan SEMUA open orders di Polymarket & lokal?")) return;
       await botPost("/api/bot/cancel-all", {});
+      loadPortfolio(true);
     });
 
     document.getElementById("btn-bot-reset-paper").addEventListener("click", async () => {
       if (!confirm("Reset saldo simulasi PAPER dan riwayat PAPER ke modal awal?")) return;
       await botPost("/api/bot/reset-paper", {});
+      loadPortfolio(true);
     });
 
     document.getElementById("btn-bot-kill").addEventListener("click", async () => {
       if (!confirm("AKTIFKAN KILL SWITCH DARURAT?\nSemua auto-trade akan dihentikan dan seluruh open order akan dibatalkan seketika!")) return;
       await botPost("/api/bot/kill-switch", {});
+      loadPortfolio(true);
     });
+
+    // ==================== TAB & PORTOFOLIO (PNL KUMULATIF / SEMENTARA / HISTORY) ====================
+    function fmtSignedUsd(n, d = 2) {
+      if (n == null || isNaN(n)) return "-";
+      const v = Number(n);
+      const sign = v > 0 ? "+" : (v < 0 ? "-" : "");
+      return `${sign}$${fmt(Math.abs(v), d)}`;
+    }
+
+    function pnlCls(n) {
+      const v = Number(n || 0);
+      if (v > 0.0001) return "ok";
+      if (v < -0.0001) return "err";
+      return "";
+    }
+
+    window.switchTab = function(tabId) {
+      document.querySelectorAll(".tab-btn").forEach((b) => {
+        b.classList.toggle("active", b.getAttribute("data-tab") === tabId);
+      });
+      document.querySelectorAll(".tab-pane").forEach((p) => {
+        p.classList.toggle("active", p.id === tabId);
+      });
+      if (tabId !== "tab-radar") {
+        loadPortfolio(false);
+      }
+    };
+
+    function renderHeroPnl(pnl) {
+      if (!pnl) return;
+      const cumEl = document.getElementById("hero-cum-pnl");
+      const cumPctTxt = pnl.total_cost_all_usd > 0 ? ` (${pnl.cumulative_pnl_pct >= 0 ? "+" : ""}${fmt(pnl.cumulative_pnl_pct, 2)}%)` : "";
+      cumEl.textContent = `${fmtSignedUsd(pnl.cumulative_pnl_usd, 4)}${cumPctTxt}`;
+      cumEl.className = `pnl-val mono ${pnlCls(pnl.cumulative_pnl_usd)}`;
+      document.getElementById("hero-cum-sub").textContent =
+        `Terealisasi: ${fmtSignedUsd(pnl.realized_pnl_usd, 2)} · Tertutup: ${pnl.closed_count || 0} posisi`;
+
+      const unrEl = document.getElementById("hero-unr-pnl");
+      const unrPctTxt = pnl.active_cost_usd > 0 ? ` (${pnl.unrealized_pnl_pct >= 0 ? "+" : ""}${fmt(pnl.unrealized_pnl_pct, 2)}%)` : "";
+      unrEl.textContent = `${fmtSignedUsd(pnl.unrealized_pnl_usd, 4)}${unrPctTxt}`;
+      unrEl.className = `pnl-val mono ${pnlCls(pnl.unrealized_pnl_usd)}`;
+      document.getElementById("hero-unr-sub").textContent =
+        `${pnl.active_count || 0} posisi aktif · Nilai $${fmt(pnl.active_value_usd, 2)} vs Modal $${fmt(pnl.active_cost_usd, 2)}`;
+
+      document.getElementById("hero-equity").textContent = `$${fmt(pnl.total_equity_usd, 2)}`;
+      document.getElementById("hero-equity-sub").textContent =
+        `Tunai $${fmt(pnl.cash_balance_usd, 2)} pUSD · Posisi $${fmt(pnl.active_value_usd, 2)}`;
+    }
+
+    async function loadPortfolio(force = false) {
+      try {
+        const res = await fetch(`/api/bot/portfolio?force=${force ? 1 : 0}`);
+        if (res.status === 401) { window.location.href = "/login"; return; }
+        if (!res.ok) return;
+        const port = await res.json();
+        renderPortfolio(port);
+      } catch (_) {}
+    }
+
+    function renderPortfolio(port) {
+      const pnl = port.pnl_summary || {};
+      renderHeroPnl(pnl);
+
+      const updEl = document.getElementById("hero-port-updated");
+      if (updEl && port.updated_at_wib) updEl.textContent = `Sync portofolio: ${port.updated_at_wib}`;
+
+      const active = port.active_positions || [];
+      const closed = port.closed_positions || [];
+      const openOrd = port.combined_open_orders || [];
+      const acts = port.activities || [];
+
+      document.getElementById("badge-pos").textContent = active.length;
+      document.getElementById("badge-ord").textContent = openOrd.length;
+      document.getElementById("badge-hist").textContent = acts.length + closed.length;
+
+      // Summary Tab 2 (Posisi Aktif)
+      document.getElementById("pos-sum-cost").textContent = `$${fmt(pnl.active_cost_usd, 2)}`;
+      document.getElementById("pos-sum-val").textContent = `$${fmt(pnl.active_value_usd, 2)}`;
+      const posUnr = document.getElementById("pos-sum-unr");
+      posUnr.textContent = `${fmtSignedUsd(pnl.unrealized_pnl_usd, 4)} (${pnl.unrealized_pnl_pct >= 0 ? "+" : ""}${fmt(pnl.unrealized_pnl_pct, 2)}%)`;
+      posUnr.className = `stat-val mono ${pnlCls(pnl.unrealized_pnl_usd)}`;
+      document.getElementById("pos-sum-red").textContent = `${pnl.redeemable_count || 0} posisi`;
+
+      // Tabel Tab 2: Posisi Aktif (Open Positions)
+      const posBody = document.getElementById("positions-body");
+      if (!active.length) {
+        posBody.innerHTML = `<tr><td colspan="9" class="muted">Belum ada posisi aktif di akun Polymarket Anda saat ini.</td></tr>`;
+      } else {
+        posBody.innerHTML = active.map((p) => {
+          const cls = pnlCls(p.unrealized_pnl_usd);
+          const stBadge = p.redeemable
+            ? `<span class="badge ok">SIAP KLAIM</span>`
+            : `<span class="badge">${p.status}</span>`;
+          return `
+          <tr>
+            <td><strong>${p.title}</strong><div class="muted mono">Outcome: <strong>${p.outcome}</strong> · Entry: ${p.entry_at_wib}</div></td>
+            <td class="num">${stBadge}</td>
+            <td class="num mono">${fmt(p.current_size, 2)}</td>
+            <td class="num mono">$${fmt(p.avg_price, 3)}</td>
+            <td class="num mono">$${fmt(p.current_price, 3)}</td>
+            <td class="num mono">$${fmt(p.cost_usd, 2)}</td>
+            <td class="num mono">$${fmt(p.current_value_usd, 2)}</td>
+            <td class="num mono ${cls}"><strong>${fmtSignedUsd(p.unrealized_pnl_usd, 4)}</strong><div class="muted">(${p.percent_pnl >= 0 ? "+" : ""}${fmt(p.percent_pnl, 2)}%)</div></td>
+            <td class="num"><a href="${p.url}" target="_blank" rel="noopener" style="color:var(--primary)">Buka</a></td>
+          </tr>`;
+        }).join("");
+      }
+
+      // Tabel Tab 3: Open Orders
+      const ordBody = document.getElementById("open-orders-body");
+      if (!openOrd.length) {
+        ordBody.innerHTML = `<tr><td colspan="7" class="muted">Tidak ada antrian open order aktif saat ini (CLOB Live &amp; Paper bersih).</td></tr>`;
+      } else {
+        ordBody.innerHTML = openOrd.map((o) => {
+          const oid = o.order_id || o.id || "";
+          const srcTag = o.source === "CLOB_LIVE" ? `<span class="badge ok">CLOB LIVE</span>` : `<span class="badge">PAPER</span>`;
+          const sideLbl = o.action || `${o.side || "BUY"} ${o.outcome || ""}`;
+          const mktLbl = o.event_title ? `${o.event_title} (${o.bracket || ""})` : `Asset ${String(o.asset_id || "").slice(0, 14)}...`;
+          const origSz = o.original_size != null ? o.original_size : (o.shares || 0);
+          const matchSz = o.size_matched != null ? o.size_matched : 0;
+          const remUsd = o.remaining_usd != null ? o.remaining_usd : (o.cost_usd || 0);
+          return `
+          <tr>
+            <td>${srcTag}<div class="muted mono">${String(oid).slice(0, 14)}...</div></td>
+            <td><strong>${sideLbl}</strong><div class="muted">${mktLbl}</div></td>
+            <td class="num mono">$${fmt(o.price, 3)}</td>
+            <td class="num mono">${fmt(matchSz, 1)} / ${fmt(origSz, 1)} sh</td>
+            <td class="num mono">$${fmt(remUsd, 2)}</td>
+            <td class="num mono">${o.created_at_wib || "-"}</td>
+            <td class="num"><button class="secondary sm" type="button" onclick="cancelBotOrder('${oid}')">Cancel</button></td>
+          </tr>`;
+        }).join("");
+      }
+
+      // Tabel Tab 4a: History Aktivitas Polymarket
+      const actBody = document.getElementById("history-act-body");
+      if (!acts.length) {
+        actBody.innerHTML = `<tr><td colspan="7" class="muted">Belum ada riwayat aktivitas transaksi di Polymarket.</td></tr>`;
+      } else {
+        actBody.innerHTML = acts.map((a) => {
+          const txLink = a.tx_url ? `<a href="${a.tx_url}" target="_blank" rel="noopener" style="color:var(--primary)">${a.tx_hash.slice(0, 10)}...</a>` : "-";
+          const mktLink = a.url ? `<a href="${a.url}" target="_blank" rel="noopener" style="color:var(--fg)"><strong>${a.title}</strong></a>` : `<strong>${a.title}</strong>`;
+          return `
+          <tr>
+            <td class="mono">${a.ts_wib}</td>
+            <td><span class="badge">${a.type}</span> <span class="muted">${a.side !== "-" ? a.side : ""}</span></td>
+            <td>${mktLink}<div class="muted">Outcome: ${a.outcome}</div></td>
+            <td class="num mono">${a.shares > 0 ? fmt(a.shares, 2) : "-"}</td>
+            <td class="num mono">${a.price > 0 ? "$" + fmt(a.price, 3) : "-"}</td>
+            <td class="num mono">$${fmt(a.amount_usd, 2)}</td>
+            <td class="num mono">${txLink}</td>
+          </tr>`;
+        }).join("");
+      }
+
+      // Tabel Tab 4b: Posisi Selesai (Closed / Realized PnL)
+      const closedBody = document.getElementById("history-closed-body");
+      if (!closed.length) {
+        closedBody.innerHTML = `<tr><td colspan="7" class="muted">Belum ada posisi yang selesai (closed / settled). Setelah market weather selesai resolusi, Realized PnL akan tampil di sini.</td></tr>`;
+      } else {
+        closedBody.innerHTML = closed.map((c) => {
+          const cls = pnlCls(c.realized_pnl_usd);
+          return `
+          <tr>
+            <td><strong>${c.title}</strong><div class="muted">Outcome: ${c.outcome}</div></td>
+            <td class="num"><span class="badge">${c.status}</span></td>
+            <td class="num mono">${fmt(c.total_size, 2)}</td>
+            <td class="num mono">$${fmt(c.avg_price, 3)}</td>
+            <td class="num mono">$${fmt(c.cost_usd, 2)}</td>
+            <td class="num mono ${cls}"><strong>${fmtSignedUsd(c.realized_pnl_usd, 2)}</strong></td>
+            <td class="num mono">${c.entry_at_wib}</td>
+          </tr>`;
+        }).join("");
+      }
+    }
+
+    // Pastikan hero PnL juga ikut ter-update dari polling /api/bot/status
+    const _origRenderBotStatus = renderBotStatus;
+    renderBotStatus = function(st) {
+      _origRenderBotStatus(st);
+      if (st && st.pnl_summary) renderHeroPnl(st.pnl_summary);
+    };
 
     document.getElementById("btn-scan").addEventListener("click", () => loadScan(true, "manual"));
     document.getElementById("btn-auto").addEventListener("click", () => {
@@ -801,11 +1194,13 @@
       }
     }, 1000);
 
-    // Polling ringan status daemon 24/7 tiap 12 detik (tanpa memicu scan Gemini)
+    // Polling ringan status daemon 24/7 tiap 12 detik & portofolio/PnL tiap 25 detik
     setInterval(loadBotStatus, 12000);
+    setInterval(() => loadPortfolio(false), 25000);
 
     updateAutoUi();
     loadBotStatus();
+    loadPortfolio(false);
     loadScan(false, "manual");
   </script>
 </body>
