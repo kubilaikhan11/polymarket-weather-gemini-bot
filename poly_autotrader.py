@@ -440,6 +440,42 @@ class LivePolymarketClient:
             except Exception as exc:
                 self.last_error = f"Gagal tarik riwayat aktivitas: {str(exc)[:140]}"
 
+            # Tarik seluruh riwayat DEPOSIT & WITHDRAWAL (full_history=True) agar ROI Kumulatif Akun akurat terhadap Setoran Bersih
+            total_deposited = 0.0
+            total_withdrawn = 0.0
+            try:
+                dep_pages = 0
+                for page in self.client.list_activity(
+                    user=user_addr,
+                    activity_types=["DEPOSIT", "WITHDRAWAL"],
+                    full_history=True,
+                    page_size=100,
+                ):
+                    for a in (getattr(page, "items", None) or ()):
+                        tp_raw = getattr(a, "type", "")
+                        tp_str = str(getattr(tp_raw, "value", tp_raw)).upper()
+                        amt = float(getattr(a, "amount", 0) or 0)
+                        if tp_str == "DEPOSIT":
+                            total_deposited += amt
+                        elif tp_str in ("WITHDRAWAL", "WITHDRAW"):
+                            total_withdrawn += amt
+                    dep_pages += 1
+                    if dep_pages >= 20:
+                        break
+            except Exception:
+                # Fallback: hitung dari daftar activities terbaru jika filter gagal
+                for a in activities:
+                    tp_str = str(a.get("type") or "").upper()
+                    amt = float(a.get("amount_usd") or 0.0)
+                    if tp_str == "DEPOSIT":
+                        total_deposited += amt
+                    elif tp_str in ("WITHDRAWAL", "WITHDRAW"):
+                        total_withdrawn += amt
+
+            total_deposited = round(total_deposited, 4)
+            total_withdrawn = round(total_withdrawn, 4)
+            net_deposit = round(total_deposited - total_withdrawn, 4)
+
             # Tarik open orders langsung tanpa deadlock (akses self.client langsung di dalam self._lock)
             clob_open: List[Dict[str, Any]] = []
             try:
@@ -481,13 +517,24 @@ class LivePolymarketClient:
                 + sum(x["realized_pnl_usd"] for x in closed_positions),
                 4,
             )
-            cum_pnl = round(unr_total + real_total, 4)
+            pos_pnl = round(unr_total + real_total, 4)
             tot_cost_all = round(active_cost + sum(x["cost_usd"] for x in closed_positions), 4)
             unr_pct = round((unr_total / active_cost) * 100.0, 2) if active_cost > 0 else 0.0
-            cum_pct = round((cum_pnl / tot_cost_all) * 100.0, 2) if tot_cost_all > 0 else 0.0
             cash_bal = round(float(self.usdc_balance or 0.0), 4)
             tot_eq = round(cash_bal + active_val, 4)
             redeem_cnt = sum(1 for x in active_positions if x["redeemable"])
+
+            # PnL Kumulatif Akun = Total Ekuitas - Setoran Bersih (Deposit - Withdraw), ROI vs Setoran Bersih
+            if total_deposited > 0.0:
+                cum_pnl = round(tot_eq - net_deposit, 4)
+                roi_basis = round(net_deposit if net_deposit > 0.0 else total_deposited, 4)
+                cum_pct = round((cum_pnl / roi_basis) * 100.0, 2) if roi_basis > 0.0 else 0.0
+                pnl_basis_mode = "net_deposit"
+            else:
+                cum_pnl = pos_pnl
+                roi_basis = tot_cost_all
+                cum_pct = round((cum_pnl / tot_cost_all) * 100.0, 2) if tot_cost_all > 0.0 else 0.0
+                pnl_basis_mode = "position_cost"
 
             return {
                 "connected": True,
@@ -499,8 +546,14 @@ class LivePolymarketClient:
                     "unrealized_pnl_usd": unr_total,
                     "unrealized_pnl_pct": unr_pct,
                     "realized_pnl_usd": real_total,
+                    "position_pnl_usd": pos_pnl,
                     "cumulative_pnl_usd": cum_pnl,
                     "cumulative_pnl_pct": cum_pct,
+                    "total_deposited_usd": total_deposited,
+                    "total_withdrawn_usd": total_withdrawn,
+                    "net_deposit_usd": net_deposit,
+                    "roi_basis_usd": roi_basis,
+                    "pnl_basis_mode": pnl_basis_mode,
                     "active_cost_usd": active_cost,
                     "active_value_usd": active_val,
                     "total_cost_all_usd": tot_cost_all,

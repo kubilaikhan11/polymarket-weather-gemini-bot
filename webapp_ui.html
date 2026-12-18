@@ -197,12 +197,12 @@
     <!-- RINGKASAN HALAMAN MUKA: PNL KUMULATIF, PNL SEMENTARA, EKUITAS & STATUS -->
     <section class="pnl-hero" aria-label="Ringkasan PnL dan Ekuitas">
       <div class="pnl-card">
-        <div class="muted">PnL Kumulatif (Total Akun)</div>
+        <div class="muted">PnL Kumulatif Akun (vs Setoran Bersih)</div>
         <div id="hero-cum-pnl" class="pnl-val mono">-</div>
-        <div id="hero-cum-sub" class="muted mono">Terealisasi: - · Tertutup: 0</div>
+        <div id="hero-cum-sub" class="muted mono">Setoran Awal: - · Terealisasi: -</div>
       </div>
       <div class="pnl-card">
-        <div class="muted">PnL Sementara (Posisi Aktif)</div>
+        <div class="muted">PnL Sementara (ROI Posisi Aktif)</div>
         <div id="hero-unr-pnl" class="pnl-val mono">-</div>
         <div id="hero-unr-sub" class="muted mono">0 posisi aktif · Nilai - vs Modal -</div>
       </div>
@@ -1234,15 +1234,24 @@
     function renderHeroPnl(pnl) {
       if (!pnl) return;
       const cumEl = document.getElementById("hero-cum-pnl");
-      const cumPctTxt = pnl.total_cost_all_usd > 0 ? ` (${pnl.cumulative_pnl_pct >= 0 ? "+" : ""}${fmt(pnl.cumulative_pnl_pct, 2)}%)` : "";
-      cumEl.textContent = `${fmtSignedUsd(pnl.cumulative_pnl_usd, 4)}${cumPctTxt}`;
+      const hasBasis = (Number(pnl.roi_basis_usd || 0) > 0) || (Number(pnl.total_cost_all_usd || 0) > 0);
+      const cumPctTxt = hasBasis ? ` (${pnl.cumulative_pnl_pct >= 0 ? "+" : ""}${fmt(pnl.cumulative_pnl_pct, 2)}%)` : "";
+      cumEl.textContent = `${fmtSignedUsd(pnl.cumulative_pnl_usd, 2)}${cumPctTxt}`;
       cumEl.className = `pnl-val mono ${pnlCls(pnl.cumulative_pnl_usd)}`;
-      document.getElementById("hero-cum-sub").textContent =
-        `Terealisasi: ${fmtSignedUsd(pnl.realized_pnl_usd, 2)} · Tertutup: ${pnl.closed_count || 0} posisi`;
+      if (Number(pnl.total_deposited_usd || 0) > 0) {
+        const depTxt = Number(pnl.total_withdrawn_usd || 0) > 0
+          ? `Setoran Bersih: $${fmt(pnl.net_deposit_usd, 2)} (Dep $${fmt(pnl.total_deposited_usd, 2)} / WD $${fmt(pnl.total_withdrawn_usd, 2)})`
+          : `Setoran Awal: $${fmt(pnl.net_deposit_usd, 2)}`;
+        document.getElementById("hero-cum-sub").textContent =
+          `${depTxt} · Terealisasi: ${fmtSignedUsd(pnl.realized_pnl_usd, 2)} · Tertutup: ${pnl.closed_count || 0}`;
+      } else {
+        document.getElementById("hero-cum-sub").textContent =
+          `Terealisasi: ${fmtSignedUsd(pnl.realized_pnl_usd, 2)} · Tertutup: ${pnl.closed_count || 0} posisi`;
+      }
 
       const unrEl = document.getElementById("hero-unr-pnl");
       const unrPctTxt = pnl.active_cost_usd > 0 ? ` (${pnl.unrealized_pnl_pct >= 0 ? "+" : ""}${fmt(pnl.unrealized_pnl_pct, 2)}%)` : "";
-      unrEl.textContent = `${fmtSignedUsd(pnl.unrealized_pnl_usd, 4)}${unrPctTxt}`;
+      unrEl.textContent = `${fmtSignedUsd(pnl.unrealized_pnl_usd, 2)}${unrPctTxt}`;
       unrEl.className = `pnl-val mono ${pnlCls(pnl.unrealized_pnl_usd)}`;
       document.getElementById("hero-unr-sub").textContent =
         `${pnl.active_count || 0} posisi aktif · Nilai $${fmt(pnl.active_value_usd, 2)} vs Modal $${fmt(pnl.active_cost_usd, 2)}`;
