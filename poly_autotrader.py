@@ -258,7 +258,12 @@ class LivePolymarketClient:
             res = self.client.get_balance_allowance(params)
             if isinstance(res, dict):
                 bal = _parse_usdc_amount(res.get("balance"))
-                allow = _parse_usdc_amount(res.get("allowance"))
+                allow_raw = res.get("allowance")
+                if allow_raw is None and isinstance(res.get("allowances"), dict) and res["allowances"]:
+                    allow_vals = [_parse_usdc_amount(v) for v in res["allowances"].values()]
+                    allow = max(allow_vals) if allow_vals else 0.0
+                else:
+                    allow = _parse_usdc_amount(allow_raw)
                 self.usdc_balance = bal
                 self.usdc_allowance = allow
                 self.last_balance_sync_utc = _utc_now_iso()
