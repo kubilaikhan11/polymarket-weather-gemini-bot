@@ -2252,13 +2252,13 @@ class WeatherAutoTrader:
             if post_only_forced:
                 if max_limit < 0.50 or max_limit > 0.965 or (best_ask > 0 and max_limit >= best_ask):
                     return False, f"Harga Maker Sniper tidak aman (maker ${max_limit:.3f}, ask ${best_ask:.3f}).", None
-                # Batasi maks 3 antrian pasif Maker Sniper bersamaan agar kas tidak terkunci penuh
+                # Batas keamanan soft 10 antrian pasif bersamaan; pembatasan utama berbasis 80% kas bebas (di bawah)
                 open_snipers = sum(
                     1 for o in self.open_orders
                     if o.get("status") == "OPEN" and o.get("mode", "paper") == mode and o.get("order_style") == "maker_sniper"
                 )
-                if source != "manual" and open_snipers >= 3:
-                    return False, "Batas 3 antrian pasif Maker Sniper bersamaan tercapai — tunggu order terisi/batal dulu.", None
+                if source != "manual" and open_snipers >= 10:
+                    return False, "Batas pengaman 10 antrian pasif Maker Sniper bersamaan tercapai.", None
             else:
                 if max_limit <= 0.05 or max_limit > 0.985 or best_ask <= 0.05 or best_ask > 0.985:
                     return False, f"Harga tidak aman (best_ask ${best_ask:.3f}, max_limit ${max_limit:.3f}).", None
@@ -2305,11 +2305,51 @@ class WeatherAutoTrader:
             max_exp_usd = round(bankroll_base * (max_exp_pct / 100.0), 2)
             rem_exp_usd = max(0.0, round(max_exp_usd - current_exp, 2))
 
-            buy_usd = min(rec_usd, avail_bal, rem_exp_usd, rem_city_usd)
+            # Kuota kas Maker Sniper berbasis 80% kas bebas (sisakan 20% untuk Taker instan, cegah 'not enough balance' di CLOB)
+            open_sniper_usd = round(
+                sum(
+                    float(o.get("cost_usd") or 0.0)
+                    for o in self.open_orders
+                    if o.get("status") == "OPEN"
+                    and o.get("mode", "paper") == mode
+                    and o.get("order_style") == "maker_sniper"
+                ),
+                2,
+            )
+            open_other_buy_usd = round(
+                sum(
+                    float(o.get("cost_usd") or 0.0)
+                    for o in self.open_orders
+                    if o.get("status") == "OPEN"
+                    and o.get("mode", "paper") == mode
+                    and o.get("order_style") != "maker_sniper"
+                    and not str(o.get("action") or "").upper().startswith("SELL")
+                ),
+                2,
+            )
+            if mode == "live":
+                free_clob_cash = max(0.0, round(avail_bal - open_sniper_usd - open_other_buy_usd, 2))
+                sniper_pool_base = max(0.0, round(avail_bal - open_other_buy_usd, 2))
+            else:
+                free_clob_cash = avail_bal
+                sniper_pool_base = round(avail_bal + open_sniper_usd, 2)
+
+            sniper_cap_usd = round(sniper_pool_base * 0.80, 2)
+            rem_sniper_usd = max(0.0, round(sniper_cap_usd - open_sniper_usd, 2))
+            if post_only_forced and source != "manual":
+                if rem_sniper_usd < 5.0:
+                    return (
+                        False,
+                        f"Kuota kas antrian pasif Maker Sniper penuh (80% kas = ${sniper_cap_usd:.2f}, terpakai ${open_sniper_usd:.2f}; 20% disisakan untuk Taker instan).",
+                        None,
+                    )
+                buy_usd = min(rec_usd, free_clob_cash, rem_exp_usd, rem_city_usd, rem_sniper_usd)
+            else:
+                buy_usd = min(rec_usd, free_clob_cash, rem_exp_usd, rem_city_usd)
             if buy_usd < 5.0:
                 return (
                     False,
-                    f"Dana/kuota eksposur tidak cukup (tersisa ${buy_usd:.2f}; saldo ${avail_bal:.2f}, eksposur ${current_exp:.2f}/${max_exp_usd:.2f}).",
+                    f"Dana/kuota eksposur tidak cukup (tersisa ${buy_usd:.2f}; kas bebas ${free_clob_cash:.2f}, eksposur ${current_exp:.2f}/${max_exp_usd:.2f}).",
                     None,
                 )
 
@@ -2330,7 +2370,10 @@ class WeatherAutoTrader:
             shares = math.floor((buy_usd / exec_price) * 100.0) / 100.0
             if shares < min_order_size:
                 needed_usd = round(min_order_size * exec_price, 2)
-                if needed_usd <= min(avail_bal, rem_exp_usd, rem_city_usd, float(pick.get("alloc_cap_usd") or rec_usd)):
+                max_bump = min(free_clob_cash, rem_exp_usd, rem_city_usd, float(pick.get("alloc_cap_usd") or rec_usd))
+                if post_only_forced and source != "manual":
+                    max_bump = min(max_bump, rem_sniper_usd)
+                if needed_usd <= max_bump:
                     shares = round(min_order_size, 2)
                     buy_usd = needed_usd
                 else:
@@ -3204,8 +3247,15 @@ class WeatherAutoTrader:
                     except Exception as exc_rec:
                         self._log("WARN", f"Smart Capital Recycling dilewati karena error: {exc_rec}", category="ORDER")
 
-                # Prioritas 2: Eksekusi Peluang Baru yang lolos 8-Gate Firewall (termasuk Maker Sniper & Multi-Bracket Ladder)
-                for p in top_picks:
+                # Prioritas 2: Eksekusi Peluang Baru — Taker Instan SELALU didahulukan sebelum antrian pasif Maker Sniper!
+                ordered_picks = sorted(
+                    top_picks,
+                    key=lambda p: (
+                        1 if (bool(p.get("post_only_forced")) or str(p.get("execution_mode") or "") == "maker_sniper") else 0,
+                        int(p.get("rank") or 999),
+                    ),
+                )
+                for p in ordered_picks:
                     ok_ex, msg_ex, rec = self.execute_pick(p, source="auto")
                     if ok_ex and rec:
                         executed.append(rec)

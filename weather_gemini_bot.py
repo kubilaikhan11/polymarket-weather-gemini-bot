@@ -1645,11 +1645,12 @@ def validate_and_filter_gemini_picks(
             if c_slug:
                 used_city_usd[c_slug] = round(used_city_usd.get(c_slug, 0.0) + float(oo.get("remaining_usd") or oo.get("cost_usd") or 0.0), 2)
 
+    prelim_passed: List[Dict[str, Any]] = []
     verified: List[Dict[str, Any]] = []
     rejected: List[Dict[str, Any]] = []
     seen_keys = set()
 
-    for raw_p in (parsed.get("top_picks") or []):
+    for orig_idx, raw_p in enumerate(parsed.get("top_picks") or []):
         title_k = (raw_p.get("event_title") or "").strip().lower()
         url_k = (raw_p.get("url") or "").strip().lower()
         icao_k = (raw_p.get("icao") or "").strip().upper()
@@ -1747,45 +1748,16 @@ def validate_and_filter_gemini_picks(
             )
         )
 
-        # Layer 1 & 2 + Upgrade #2 (Multi-Bracket Ladder Shared City Cap)
+        # Pass 1: Evaluasi 8-Gate pada kapasitas individu dulu (kuota kumulatif kota diterapkan di Pass 2 agar Taker Instan didahulukan di atas Maker Sniper!)
         total_bankroll = float(dataset.get("budget_usd") or 100.0)
         min_buy = 5.0 if total_bankroll >= 40.0 else 2.0
         min_prof = 0.20 if total_bankroll >= 40.0 else 0.08
         is_high_conf_city = is_math_lock or after_sunset or (kind == "lowest" and loc_hr >= rp["lowest_min_hour"])
         city_cap_pct = rp["city_cap_high_pct"] if is_high_conf_city else rp["city_cap_pre_pct"]
         city_cap_usd = round(total_bankroll * city_cap_pct, 2)
-        city_used_now = float(used_city_usd.get(ev_slug, 0.0))
-        rem_city_usd = round(max(0.0, city_cap_usd - city_used_now), 2)
-
-        if city_pick_count.get(ev_slug, 0) >= 3:
-            rejected.append({
-                "event_title": ev.get("event_title"),
-                "icao": ev.get("icao"),
-                "bracket": bracket_obj["label"],
-                "action": action_norm,
-                "ai_prob_pct": ai_prob,
-                "best_ask": best_ask,
-                "best_bid": best_bid,
-                "bid_ask_spread": bid_ask_spread,
-                "reject_reason": "Batas Multi-Bracket Ladder (maks 3 bracket per kota) tercapai.",
-            })
-            continue
-        if rem_city_usd < min_buy:
-            rejected.append({
-                "event_title": ev.get("event_title"),
-                "icao": ev.get("icao"),
-                "bracket": bracket_obj["label"],
-                "action": action_norm,
-                "ai_prob_pct": ai_prob,
-                "best_ask": best_ask,
-                "best_bid": best_bid,
-                "bid_ask_spread": bid_ask_spread,
-                "reject_reason": f"Batas kumulatif kota ({int(city_cap_pct*100)}% = ${city_cap_usd:.0f}, terpakai ${city_used_now:.2f}) sudah penuh.",
-            })
-            continue
 
         alloc_pct = get_alloc_pct(lock_tag, risk_profile=rp_name)
-        alloc_cap_usd = round(min(total_bankroll * alloc_pct, rem_city_usd), 2)
+        alloc_cap_usd = round(min(total_bankroll * alloc_pct, city_cap_usd), 2)
 
         raw_safe_lvls = bracket_obj.get(f"_{pfx}_safe_levels")
         fee_meta = bracket_obj.get("_fee_meta") or {}
@@ -1971,7 +1943,149 @@ def validate_and_filter_gemini_picks(
             })
             continue
 
-        # LOLOS SEMUA 8 GATE! Catat pemakaian kuota kota & timpa metrik finansial dari simulasi CLOB live
+        # LOLOS SEMUA 8 GATE (Pass 1)! Simpan ke antrian Pass 2 agar Taker Instan SELALU diprioritaskan di atas Maker Sniper untuk kuota kota!
+        prelim_passed.append({
+            "orig_idx": orig_idx,
+            "ev": ev,
+            "ev_slug": ev_slug,
+            "bracket_obj": bracket_obj,
+            "pfx": pfx,
+            "action_norm": action_norm,
+            "raw_p": raw_p,
+            "raw_safe_lvls": raw_safe_lvls,
+            "fee_meta": fee_meta,
+            "lock_tag": lock_tag,
+            "is_math_lock": is_math_lock,
+            "execution_mode": execution_mode,
+            "post_only_forced": post_only_forced,
+            "total_bankroll": total_bankroll,
+            "min_buy": min_buy,
+            "min_prof": min_prof,
+            "city_cap_pct": city_cap_pct,
+            "city_cap_usd": city_cap_usd,
+            "alloc_pct": alloc_pct,
+            "alloc_cap_usd": alloc_cap_usd,
+            "ai_prob": ai_prob,
+            "best_ask": best_ask,
+            "best_bid": best_bid,
+            "bid_ask_spread": bid_ask_spread,
+            "bid_depth_5c": bid_depth_5c,
+            "exec_tick_size": exec_tick_size,
+            "spread_c": spread_c,
+            "safe_limit": safe_limit,
+            "safe_buy_usd": safe_buy_usd,
+            "safe_vwap": safe_vwap,
+            "safe_shares": safe_shares,
+            "safe_profit": safe_profit,
+            "safe_be_pct": safe_be_pct,
+            "safe_liq_usd": safe_liq_usd,
+            "full_safe": full_safe,
+            "ev_usd": ev_usd,
+            "ev_pct": ev_pct,
+        })
+
+    # Pass 2: Urutkan Taker Instan (0) DULU baru Maker Sniper Pasif (1) sesuai urutan Gemini, lalu terapkan Shared City Cap 50%/55% & maks 3 bracket/kota!
+    prelim_passed.sort(key=lambda c: (1 if c["post_only_forced"] else 0, c["orig_idx"]))
+    for c in prelim_passed:
+        ev = c["ev"]
+        ev_slug = c["ev_slug"]
+        bracket_obj = c["bracket_obj"]
+        pfx = c["pfx"]
+        action_norm = c["action_norm"]
+        raw_p = c["raw_p"]
+        post_only_forced = c["post_only_forced"]
+        execution_mode = c["execution_mode"]
+        total_bankroll = c["total_bankroll"]
+        min_buy = c["min_buy"]
+        min_prof = c["min_prof"]
+        city_cap_pct = c["city_cap_pct"]
+        city_cap_usd = c["city_cap_usd"]
+        alloc_pct = c["alloc_pct"]
+        ai_prob = c["ai_prob"]
+        best_ask = c["best_ask"]
+        best_bid = c["best_bid"]
+        bid_ask_spread = c["bid_ask_spread"]
+        bid_depth_5c = c["bid_depth_5c"]
+        exec_tick_size = c["exec_tick_size"]
+        spread_c = c["spread_c"]
+        safe_limit = c["safe_limit"]
+        safe_buy_usd = c["safe_buy_usd"]
+        safe_vwap = c["safe_vwap"]
+        safe_shares = c["safe_shares"]
+        safe_profit = c["safe_profit"]
+        safe_be_pct = c["safe_be_pct"]
+        safe_liq_usd = c["safe_liq_usd"]
+        full_safe = c["full_safe"]
+        ev_usd = c["ev_usd"]
+        ev_pct = c["ev_pct"]
+
+        city_used_now = float(used_city_usd.get(ev_slug, 0.0))
+        rem_city_usd = round(max(0.0, city_cap_usd - city_used_now), 2)
+        if city_pick_count.get(ev_slug, 0) >= 3:
+            rejected.append({
+                "event_title": ev.get("event_title"),
+                "icao": ev.get("icao"),
+                "bracket": bracket_obj["label"],
+                "action": action_norm,
+                "ai_prob_pct": ai_prob,
+                "best_ask": best_ask,
+                "best_bid": best_bid,
+                "bid_ask_spread": bid_ask_spread,
+                "reject_reason": "Batas Multi-Bracket Ladder (maks 3 bracket per kota) tercapai.",
+            })
+            continue
+        if rem_city_usd < min_buy:
+            rejected.append({
+                "event_title": ev.get("event_title"),
+                "icao": ev.get("icao"),
+                "bracket": bracket_obj["label"],
+                "action": action_norm,
+                "ai_prob_pct": ai_prob,
+                "best_ask": best_ask,
+                "best_bid": best_bid,
+                "bid_ask_spread": bid_ask_spread,
+                "reject_reason": f"Batas kumulatif kota ({int(city_cap_pct*100)}% = ${city_cap_usd:.0f}, terpakai ${city_used_now:.2f}) sudah penuh.",
+            })
+            continue
+
+        final_alloc_cap = round(min(c["alloc_cap_usd"], rem_city_usd), 2)
+        if final_alloc_cap < safe_buy_usd - 0.01:
+            if post_only_forced:
+                safe_shares = math.floor((final_alloc_cap / safe_limit) * 100.0) / 100.0
+                safe_buy_usd = round(safe_shares * safe_limit, 2)
+                safe_profit = round(safe_shares * (1.0 - safe_limit), 2)
+                safe_liq_usd = safe_buy_usd
+                ev_usd, ev_pct = calc_expected_value(ai_prob, safe_buy_usd, safe_profit)
+                full_safe = True
+            elif c["raw_safe_lvls"]:
+                sim_rescaled = simulate_buy_100(c["raw_safe_lvls"], c["fee_meta"], budget=final_alloc_cap)
+                safe_buy_usd = float(sim_rescaled["safe_buy_usd"])
+                safe_vwap = float(sim_rescaled["safe_vwap"])
+                safe_shares = float(sim_rescaled["safe_shares"])
+                safe_profit = float(sim_rescaled["safe_net_profit_usd"])
+                safe_be_pct = float(sim_rescaled["safe_breakeven_prob_pct"])
+                full_safe = bool(sim_rescaled["full_budget_safe"])
+                ev_usd, ev_pct = calc_expected_value(ai_prob, safe_buy_usd, safe_profit)
+            else:
+                ratio_r = (final_alloc_cap / safe_buy_usd) if safe_buy_usd > 0 else 0.0
+                safe_buy_usd = round(safe_buy_usd * ratio_r, 2)
+                safe_shares = round(safe_shares * ratio_r, 2)
+                safe_profit = round(safe_profit * ratio_r, 2)
+                ev_usd, ev_pct = calc_expected_value(ai_prob, safe_buy_usd, safe_profit)
+            if safe_buy_usd < min_buy or safe_profit < min_prof or ev_usd <= 0.0:
+                rejected.append({
+                    "event_title": ev.get("event_title"),
+                    "icao": ev.get("icao"),
+                    "bracket": bracket_obj["label"],
+                    "action": action_norm,
+                    "ai_prob_pct": ai_prob,
+                    "best_ask": best_ask,
+                    "best_bid": best_bid,
+                    "bid_ask_spread": bid_ask_spread,
+                    "reject_reason": f"Sisa kuota kota (${rem_city_usd:.2f}) terlalu kecil untuk profit/EV minimum.",
+                })
+                continue
+
         actual_alloc_pct = round((safe_buy_usd / total_bankroll) * 100.0, 1) if total_bankroll > 0 else 0.0
         used_city_usd[ev_slug] = round(city_used_now + safe_buy_usd, 2)
         city_pick_count[ev_slug] = city_pick_count.get(ev_slug, 0) + 1
@@ -2006,7 +2120,7 @@ def validate_and_filter_gemini_picks(
             "tick_size": exec_tick_size,
             "min_order_size": exec_min_order_size,
             "order_key": f"{ev_slug}|{ev_target_date}|{bracket_obj['label']}|{action_norm}",
-            "lock_verified": lock_tag,
+            "lock_verified": c["lock_tag"],
             "risk_profile": rp_name,
             "execution_mode": execution_mode,
             "post_only_forced": post_only_forced,
@@ -2021,7 +2135,7 @@ def validate_and_filter_gemini_picks(
             "bid_ask_spread": round(bid_ask_spread, 4),
             "bid_depth_5c_usd": round(bid_depth_5c, 2),
             "alloc_pct_cap": round(alloc_pct * 100.0, 0),
-            "alloc_cap_usd": alloc_cap_usd,
+            "alloc_cap_usd": final_alloc_cap,
             "alloc_pct_actual": actual_alloc_pct,
             "recommended_buy_usd": round(safe_buy_usd, 2),
             "safe_liquidity_usd": round(safe_liq_usd, 2),
@@ -2032,7 +2146,7 @@ def validate_and_filter_gemini_picks(
             "ev_usd": ev_usd,
             "ev_pct": ev_pct,
             "model_spread_c": spread_c,
-            "risk_level": "Sangat Rendah" if (is_math_lock or ai_prob >= 99.0) else ("Rendah" if ai_prob >= 98.0 else "Menengah-Rendah"),
+            "risk_level": "Sangat Rendah" if (c["is_math_lock"] or ai_prob >= 99.0) else ("Rendah" if ai_prob >= 98.0 else "Menengah-Rendah"),
             "reasoning_id": raw_p.get("reasoning_id") or "",
             "caution_id": raw_p.get("caution_id") or caution_default,
         })
