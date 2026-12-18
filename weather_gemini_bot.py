@@ -309,11 +309,11 @@ RISK_PROFILES: Dict[str, Dict[str, Any]] = {
         "min_win_prob_pct": 98.5,
         "min_ev_edge_pct": 0.8,
         "no_margin_c": 2.5,
-        "out_of_range_after_ss_c": 3.0,
-        "out_of_range_before_ss_c": 4.0,
-        "out_of_range_lowest_c": 3.0,
+        "out_of_range_after_ss_c": 2.5,
+        "out_of_range_before_ss_c": 2.5,
+        "out_of_range_lowest_c": 2.5,
         "yes_post_ss_drop_c": 2.0,
-        "yes_post_ss_detect_c": 2.2,
+        "yes_post_ss_detect_c": 2.0,
         "yes_late_aft_drop_c": 2.5,
         "yes_late_aft_hour": 14.5,
         "yes_late_aft_before_ss_h": 2.5,
@@ -323,12 +323,12 @@ RISK_PROFILES: Dict[str, Dict[str, Any]] = {
         "lowest_min_hour": 18.0,
         "lowest_max_hrs_rem": 6.0,
         "lowest_above_c": 2.0,
-        "lowest_detect_above_c": 2.2,
+        "lowest_detect_above_c": 2.0,
         "lowest_min_ask": 0.80,
         "highest_min_ask": 0.85,
         "max_model_spread_c": 2.2,
-        "detect_model_spread_c": 2.0,
-        "detect_oor_spread_c": 1.8,
+        "detect_model_spread_c": 2.2,
+        "detect_oor_spread_c": 2.2,
         "max_bid_ask_spread": 0.08,
         "min_best_bid": 0.75,
         "min_bid_depth_5c": 10.0,
@@ -351,11 +351,11 @@ RISK_PROFILES: Dict[str, Dict[str, Any]] = {
         "min_win_prob_pct": 96.0,
         "min_ev_edge_pct": 0.5,
         "no_margin_c": 1.7,
-        "out_of_range_after_ss_c": 2.0,
-        "out_of_range_before_ss_c": 2.8,
-        "out_of_range_lowest_c": 2.0,
+        "out_of_range_after_ss_c": 1.7,
+        "out_of_range_before_ss_c": 1.7,
+        "out_of_range_lowest_c": 1.7,
         "yes_post_ss_drop_c": 1.5,
-        "yes_post_ss_detect_c": 1.6,
+        "yes_post_ss_detect_c": 1.5,
         "yes_late_aft_drop_c": 1.8,
         "yes_late_aft_hour": 13.5,
         "yes_late_aft_before_ss_h": 3.5,
@@ -365,12 +365,12 @@ RISK_PROFILES: Dict[str, Dict[str, Any]] = {
         "lowest_min_hour": 16.0,
         "lowest_max_hrs_rem": 8.0,
         "lowest_above_c": 1.5,
-        "lowest_detect_above_c": 1.6,
+        "lowest_detect_above_c": 1.5,
         "lowest_min_ask": 0.72,
         "highest_min_ask": 0.75,
         "max_model_spread_c": 2.8,
-        "detect_model_spread_c": 2.5,
-        "detect_oor_spread_c": 2.3,
+        "detect_model_spread_c": 2.8,
+        "detect_oor_spread_c": 2.8,
         "max_bid_ask_spread": 0.10,
         "min_best_bid": 0.65,
         "min_bid_depth_5c": 8.0,
@@ -1251,7 +1251,7 @@ def collect_weather_intelligence(
                 )
                 if (ok_post or ok_late_aft) and not near_upper_flip:
                     prob_b = 99.1 if (ok_post and margin_below_peak_c >= 3.0 and hours_remaining <= 3.5) else (
-                        98.8 if (ok_post and margin_below_peak_c >= 2.2) else (98.6 if margin_below_peak_c >= 2.5 else 97.2)
+                        98.8 if (ok_post and margin_below_peak_c >= 2.0) else (98.6 if margin_below_peak_c >= 2.5 else 97.2)
                     )
                     tag_b = "LOCK PASCA-SUNSET" if ok_post else "LOCK SORE MENDINGIN"
                     lock_b = "POST_SUNSET_LOCK" if ok_post else "LATE_AFTERNOON_COOLING_LOCK"
@@ -1272,30 +1272,41 @@ def collect_weather_intelligence(
                         fc_ref=fc_rem_max_worst,
                     )
 
-            # Kasus C: OUT-OF-RANGE NO (HIGHEST) — jauh di atas puncak METAR & worst-case 3 model (ECMWF+GFS)
+            # Kasus C: OUT-OF-RANGE NO (HIGHEST) — selaras 1:1 dengan 8-Gate (sisi atas `gap_above_c` MAUPUN sisi bawah `gap_below_c`)
+            already_math_no_hi = (obs_max_rounded is not None and obs_max_rounded > hi)
             if (
                 kind == "highest"
+                and not already_math_no_hi
                 and target_date == local_today_str
                 and not metar_stale
                 and obs_max is not None
                 and fc_rem_max_worst is not None
-                and -0.5 <= hours_remaining <= 10.5
+                and -0.5 <= hours_remaining <= (11.0 if rp_name == "aggressive" else 10.5)
                 and local_hour >= (13.0 if rp_name == "aggressive" else 14.0)
                 and model_spread_c <= rp["detect_oor_spread_c"]
                 and sim_no["best_ask"] >= rp["highest_min_ask"]
             ):
-                worst_ceiling = max(obs_max, fc_rem_max_worst)
-                gap_c = delta_to_c(lo - worst_ceiling, unit)
-                if (is_after_sunset and gap_c >= rp["out_of_range_after_ss_c"]) or (not is_after_sunset and gap_c >= rp["out_of_range_before_ss_c"]):
-                    prob_c = 99.3 if (is_after_sunset and gap_c >= 4.0) else (98.8 if gap_c >= 3.0 else 97.4)
+                worst_ceiling = max(float(obs_max), float(fc_rem_max_worst))
+                gap_above_c = delta_to_c(lo - worst_ceiling, unit) if lo > -999 else -999.0
+                fc_rem_min_of_max = min(rem_max_by_model.values()) if rem_max_by_model else float(fc_rem_max_worst)
+                gap_below_c = delta_to_c(float(fc_rem_min_of_max) - hi, unit) if hi < 999 else -999.0
+                best_gap_c = max(gap_above_c, gap_below_c)
+                req_gap_c = rp["out_of_range_after_ss_c"] if is_after_sunset else rp["out_of_range_before_ss_c"]
+                if best_gap_c >= req_gap_c:
+                    prob_c = 99.3 if (is_after_sunset and best_gap_c >= 4.0) else (98.8 if best_gap_c >= 2.5 else 97.4)
+                    dir_txt = (
+                        f"{gap_above_c:.1f}°C di atas puncak METAR ({obs_max:.1f}°{unit}) & worst-case 3 model ({fc_rem_max_worst:.1f}°{unit})"
+                        if gap_above_c >= gap_below_c
+                        else f"{gap_below_c:.1f}°C di bawah proyeksi minimum 3 model ({fc_rem_min_of_max:.1f}°{unit})"
+                    )
                     _maybe_append_bet(
                         side="BUY NO",
                         lock_type="OUT_OF_RANGE_NO",
                         prob=prob_c,
                         sim=sim_no,
                         reason_txt=(
-                            f"OUT-OF-RANGE NO: Bracket '{label}' berada {gap_c:.1f}°C di atas puncak METAR ({obs_max:.1f}°{unit}) "
-                            f"dan worst-case 3 model ECMWF/GFS ({fc_rem_max_worst:.1f}°{unit}, spread {model_spread_c:.1f}°C), sisa {hours_remaining:.1f} jam."
+                            f"OUT-OF-RANGE NO: Bracket '{label}' berada {dir_txt} "
+                            f"(spread {model_spread_c:.1f}°C), sisa {hours_remaining:.1f} jam."
                         ),
                         obs_ref=obs_max,
                         obs_ref_rounded=obs_max_rounded,
@@ -1326,9 +1337,11 @@ def collect_weather_intelligence(
                         fc_ref=fc_rem_min_worst,
                     )
 
-            # Kasus E: OUT-OF-RANGE NO (LOWEST) — bracket jauh di bawah min METAR & worst-case coldest 3 model
+            # Kasus E: OUT-OF-RANGE NO (LOWEST) — selaras 1:1 dengan 8-Gate (sisi bawah `gap_below_c` MAUPUN sisi atas `gap_above_c`)
+            already_math_no_lo = (obs_min_rounded is not None and obs_min_rounded < lo)
             if (
                 kind == "lowest"
+                and not already_math_no_lo
                 and target_date == local_today_str
                 and not metar_stale
                 and obs_min is not None
@@ -1338,18 +1351,26 @@ def collect_weather_intelligence(
                 and model_spread_c <= rp["detect_oor_spread_c"]
                 and sim_no["best_ask"] >= rp["lowest_min_ask"]
             ):
-                worst_floor = min(obs_min, fc_rem_min_worst)
-                gap_c = delta_to_c(worst_floor - hi, unit)
-                if gap_c >= rp["out_of_range_lowest_c"]:
-                    prob_e = 99.2 if gap_c >= 4.0 else (98.7 if gap_c >= 3.0 else 97.2)
+                worst_floor = min(float(obs_min), float(fc_rem_min_worst))
+                gap_below_c = delta_to_c(worst_floor - hi, unit) if hi < 999 else -999.0
+                fc_rem_max_of_min = max(rem_min_by_model.values()) if rem_min_by_model else float(fc_rem_min_worst)
+                gap_above_c = delta_to_c(lo - float(fc_rem_max_of_min), unit) if lo > -999 else -999.0
+                best_gap_c = max(gap_below_c, gap_above_c)
+                if best_gap_c >= rp["out_of_range_lowest_c"]:
+                    prob_e = 99.2 if best_gap_c >= 4.0 else (98.7 if best_gap_c >= 2.5 else 97.2)
+                    dir_txt = (
+                        f"{gap_below_c:.1f}°C di bawah min METAR ({obs_min:.1f}°{unit}) & worst-case 3 model ({fc_rem_min_worst:.1f}°{unit})"
+                        if gap_below_c >= gap_above_c
+                        else f"{gap_above_c:.1f}°C di atas proyeksi terhangat 3 model ({fc_rem_max_of_min:.1f}°{unit})"
+                    )
                     _maybe_append_bet(
                         side="BUY NO",
                         lock_type="OUT_OF_RANGE_NO",
                         prob=prob_e,
                         sim=sim_no,
                         reason_txt=(
-                            f"OUT-OF-RANGE LOWEST NO: Bracket '{label}' berada {gap_c:.1f}°C di bawah min METAR ({obs_min:.1f}°{unit}) "
-                            f"dan worst-case 3 model ({fc_rem_min_worst:.1f}°{unit}, spread {model_spread_c:.1f}°C), sisa {hours_remaining:.1f} jam."
+                            f"OUT-OF-RANGE LOWEST NO: Bracket '{label}' berada {dir_txt} "
+                            f"(spread {model_spread_c:.1f}°C), sisa {hours_remaining:.1f} jam."
                         ),
                         obs_ref=obs_min,
                         obs_ref_rounded=obs_min_rounded,
@@ -1376,7 +1397,7 @@ def collect_weather_intelligence(
                 near_lower_flip = (lo > -999 and obs_min_has_t and delta_to_c(obs_min - (lo - 0.5), unit) < 0.15)
                 if margin_above_trough_c >= rp["lowest_detect_above_c"] and not near_lower_flip:
                     prob_f = 99.2 if (margin_above_trough_c >= 3.0 and hours_remaining <= 3.5) else (
-                        98.7 if margin_above_trough_c >= 2.2 else 97.2
+                        98.7 if margin_above_trough_c >= 2.0 else 97.2
                     )
                     _maybe_append_bet(
                         side="BUY YES",
