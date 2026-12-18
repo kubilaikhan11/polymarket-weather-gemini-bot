@@ -608,11 +608,13 @@ class WeatherAutoTrader:
         if env_mode not in VALID_MODES:
             env_mode = "paper"
         env_auto = os.environ.get("BOT_AUTO_START", "true").strip().lower() in ("1", "true", "yes", "on")
+        env_comp = os.environ.get("BOT_AUTO_COMPOUNDING", "true").strip().lower() in ("1", "true", "yes", "on")
 
         self.config: Dict[str, Any] = {
             "mode": "paper",  # Selalu mulai PAPER kecuali wallet siap & env/user aktifkan LIVE
             "auto_enabled": env_auto,
             "auto_manage_positions": True,  # Auto-eksekusi TP / SL / ADD_POSITION dari Gemini + Rem Besi
+            "auto_compounding": env_comp,  # Default ON: dasar modal % otomatis mengikuti Total Ekuitas Live ($100 -> $120 -> ...)
             "order_style": "limit_instant",  # "limit_instant" | "maker_post_only"
             "capital_usd": float(os.environ.get("BOT_CAPITAL_USD", "100")),
             "max_events": int(os.environ.get("BOT_MAX_EVENTS", "0")),  # 0 = SEMUA KOTA AKTIF
@@ -856,13 +858,37 @@ class WeatherAutoTrader:
             self._wake_event.clear()
             self._wake_event.wait(timeout=interval)
 
-    def _effective_bankroll(self) -> float:
-        cfg_cap = float(self.config.get("capital_usd") or 100.0)
+    def _effective_bankroll(self, refresh_live: bool = False) -> float:
+        """
+        Dasar modal (%) untuk sizing posisi & cap 50%/kota:
+          - Auto-Compounding ON (default): mengikuti 100% Total Ekuitas Live (pUSD tunai + nilai posisi aktif)
+            atau Total Ekuitas Paper (saldo paper + eksposur aktif), sehingga saat menang ($100 -> $120 -> $200)
+            ukuran posisi otomatis membesar proporsional (dan mengecil otomatis jika rugi).
+          - Auto-Compounding OFF: dibatasi plafon tetap `capital_usd` (`min(capital_usd, ekuitas)`).
+        """
+        cfg_cap = max(10.0, float(self.config.get("capital_usd") or 100.0))
+        auto_comp = bool(self.config.get("auto_compounding", True))
+
         if self.config.get("mode") == "live" and self.live_client.connected:
+            if refresh_live:
+                self.live_client.refresh_balance()
             bal = self.live_client.usdc_balance
             if bal is not None:
-                return max(0.0, min(cfg_cap, bal))
-        return max(0.0, self.paper_balance_usd)
+                port = getattr(self, "_portfolio_cache", None) or {}
+                pos_val = float((port.get("pnl_summary") or {}).get("active_value_usd") or 0.0)
+                if pos_val <= 0.0 and self.live_client.portfolio_value:
+                    pos_val = float(self.live_client.portfolio_value or 0.0)
+                if pos_val <= 0.0:
+                    pos_val = self._current_open_exposure_usd()
+                live_equity = round(max(0.0, float(bal) + max(0.0, pos_val)), 2)
+                if live_equity >= 10.0:
+                    return live_equity if auto_comp else round(min(cfg_cap, live_equity), 2)
+            return cfg_cap
+
+        paper_equity = round(max(0.0, float(self.paper_balance_usd) + self._current_open_exposure_usd()), 2)
+        if auto_comp:
+            return max(10.0, paper_equity)
+        return round(min(cfg_cap, max(10.0, paper_equity)), 2)
 
     def _current_open_exposure_usd(self) -> float:
         mode = self.config.get("mode", "paper")
@@ -1040,7 +1066,7 @@ class WeatherAutoTrader:
             if self._today_trade_count() >= max_daily:
                 return False, f"Batas maksimum transaksi harian tercapai ({max_daily} transaksi/hari).", None
 
-            # Cek Saldo & Global Exposure Cap
+            # Cek Saldo & Global Exposure Cap (mengikuti Auto-Compounding Ekuitas)
             if mode == "live":
                 if not self.live_client.connected:
                     ok_c, msg_c = self.live_client.connect()
@@ -1050,10 +1076,9 @@ class WeatherAutoTrader:
                     return False, f"Geo-blocked oleh Polymarket ({self.geoblock.get('country')}).", None
                 self.live_client.refresh_balance()
                 avail_bal = float(self.live_client.usdc_balance or 0.0)
-                bankroll_base = min(float(self.config.get("capital_usd") or 100.0), avail_bal + self._current_open_exposure_usd())
             else:
                 avail_bal = float(self.paper_balance_usd)
-                bankroll_base = float(self.config.get("capital_usd") or 100.0)
+            bankroll_base = self._effective_bankroll(refresh_live=False)
 
             current_exp = self._current_open_exposure_usd()
             max_exp_usd = round(bankroll_base * (max_exp_pct / 100.0), 2)
@@ -1471,7 +1496,7 @@ class WeatherAutoTrader:
                 if add_usd < 5.0 or best_ask <= 0.05 or best_ask > 0.985:
                     return False, f"ADD_POSITION tidak valid (add_usd=${add_usd:.2f}, ask=${best_ask:.3f}).", None
 
-                # Cek Saldo & Global Exposure Cap 80%
+                # Cek Saldo & Global Exposure Cap 80% (mengikuti Auto-Compounding Ekuitas)
                 if mode == "live":
                     if not self.live_client.connected:
                         ok_c, msg_c = self.live_client.connect()
@@ -1481,10 +1506,9 @@ class WeatherAutoTrader:
                         return False, f"Geo-blocked oleh Polymarket ({self.geoblock.get('country')}).", None
                     self.live_client.refresh_balance()
                     avail_bal = float(self.live_client.usdc_balance or 0.0)
-                    bankroll_base = min(float(self.config.get("capital_usd") or 100.0), avail_bal + self._current_open_exposure_usd())
                 else:
                     avail_bal = float(self.paper_balance_usd)
-                    bankroll_base = float(self.config.get("capital_usd") or 100.0)
+                bankroll_base = self._effective_bankroll(refresh_live=False)
 
                 max_exp_pct = float(self.config.get("max_exposure_pct") or 80.0)
                 cur_exp = self._current_open_exposure_usd()
@@ -1584,13 +1608,10 @@ class WeatherAutoTrader:
             mode = self.config.get("mode", "paper")
             if mode == "live" and self.live_client.connected:
                 self.live_client.refresh_balance()
+                self.get_portfolio(force=True)
                 self._sync_clob_anti_double_buy()
 
-            eff_cap = max(10.0, float(self.config.get("capital_usd") or 100.0))
-            if mode == "live" and self.live_client.connected and self.live_client.usdc_balance is not None:
-                total_acct = self.live_client.usdc_balance + self._current_open_exposure_usd()
-                if total_acct >= 10.0:
-                    eff_cap = min(eff_cap, round(total_acct, 2))
+            eff_cap = self._effective_bankroll(refresh_live=False)
 
             max_events = int(self.config.get("max_events") if self.config.get("max_events") is not None else 0)
             model = str(self.config.get("model") or "gemini-4-carbon")
@@ -1808,6 +1829,8 @@ class WeatherAutoTrader:
                 self.config["auto_enabled"] = bool(patch["auto_enabled"])
             if "auto_manage_positions" in patch:
                 self.config["auto_manage_positions"] = bool(patch["auto_manage_positions"])
+            if "auto_compounding" in patch:
+                self.config["auto_compounding"] = bool(patch["auto_compounding"])
             if "kill_switch" in patch:
                 self.config["kill_switch"] = bool(patch["kill_switch"])
             if "order_style" in patch:
@@ -1830,11 +1853,13 @@ class WeatherAutoTrader:
 
             self._save_state()
             ev_lbl = "SEMUA" if self.config["max_events"] == 0 else str(self.config["max_events"])
+            eff_b = self._effective_bankroll(refresh_live=False)
             self._log(
                 "INFO",
                 f"Konfigurasi diperbarui: mode={self.config['mode'].upper()}, auto={self.config['auto_enabled']}, "
-                f"manage_pos={self.config['auto_manage_positions']}, order={self.config['order_style']}, kota={ev_lbl}, "
-                f"modal=${self.config['capital_usd']:.0f}, max_exp={self.config['max_exposure_pct']:.0f}%.",
+                f"manage_pos={self.config['auto_manage_positions']}, compounding={self.config.get('auto_compounding', True)} "
+                f"(basis ${eff_b:.2f}), order={self.config['order_style']}, kota={ev_lbl}, "
+                f"plafon=${self.config['capital_usd']:.0f}, max_exp={self.config['max_exposure_pct']:.0f}%.",
                 category="CONFIG",
                 detail=dict(self.config),
             )
@@ -2001,6 +2026,7 @@ class WeatherAutoTrader:
                 "pnl_summary": pnl_sum,
                 "geoblock": dict(self.geoblock),
                 "paper_balance_usd": round(self.paper_balance_usd, 2),
+                "effective_bankroll_usd": round(self._effective_bankroll(refresh_live=False), 2),
                 "current_exposure_usd": self._current_open_exposure_usd(),
                 "today_trades_count": self._today_trade_count(),
                 "open_orders": list(self.open_orders),

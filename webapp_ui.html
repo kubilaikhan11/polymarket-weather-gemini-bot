@@ -290,6 +290,12 @@
               <option value="0">OFF (Saran Saja)</option>
             </select>
           </label>
+          <label class="muted">Auto-Compounding:
+            <select id="sel-auto-compound">
+              <option value="1">ON (Ikuti Ekuitas Live)</option>
+              <option value="0">OFF (Plafon Tetap)</option>
+            </select>
+          </label>
           <label class="muted">Maks Eksposur (%):
             <input id="inp-max-exp" type="number" min="10" max="95" step="5" value="80" style="width:64px" />
           </label>
@@ -656,7 +662,8 @@
         `[Scan Manual] Menarik METAR resmi + Ensemble ECMWF/GFS + CLOB untuk ${evs === "0" ? "SEMUA KOTA" : evs + " kota"} + ${model}...`;
 
       try {
-        const res = await fetch(`/api/analyze?capital=${encodeURIComponent(cap)}&max_events=${encodeURIComponent(evs)}&model=${encodeURIComponent(model)}&force=${force ? 1 : 0}`);
+        const autoComp = (document.getElementById("sel-auto-compound")?.value ?? "1") === "1" ? 1 : 0;
+        const res = await fetch(`/api/analyze?capital=${encodeURIComponent(cap)}&auto_compound=${autoComp}&max_events=${encodeURIComponent(evs)}&model=${encodeURIComponent(model)}&force=${force ? 1 : 0}`);
         if (res.status === 401) {
           window.location.href = "/login";
           return;
@@ -925,14 +932,17 @@
           : `Server 24/7 berjalan independen meski browser ditutup · Terakhir tick: ${st.last_tick_wib || "menunggu boot..."}`;
 
       const pvTxt = (w.portfolio_value != null && Number(w.portfolio_value) > 0) ? ` · Posisi $${fmt(w.portfolio_value, 2)}` : "";
+      const isComp = cfg.auto_compounding !== false;
+      const effBank = st.effective_bankroll_usd != null ? st.effective_bankroll_usd : cfg.capital_usd;
+      const compTag = isComp ? `Auto-Compound · Basis $${fmt(effBank, 2)}` : `Plafon Tetap $${fmt(cfg.capital_usd, 0)}`;
       if (isLive) {
         document.getElementById("bot-bal").textContent = w.usdc_balance != null ? `$${fmt(w.usdc_balance, 2)}` : "-";
-        document.getElementById("bot-bal-sub").textContent = `pUSD Live${pvTxt} (Cap $${fmt(cfg.capital_usd, 0)})`;
+        document.getElementById("bot-bal-sub").textContent = `pUSD Live${pvTxt} · ${compTag}`;
       } else {
         document.getElementById("bot-bal").textContent = `$${fmt(st.paper_balance_usd, 2)}`;
         document.getElementById("bot-bal-sub").textContent = w.usdc_balance != null
-          ? `Paper · Wallet Live: $${fmt(w.usdc_balance, 2)} pUSD${pvTxt}`
-          : `Saldo Virtual Simulasi (Modal $${fmt(cfg.capital_usd, 0)})`;
+          ? `Paper · ${compTag} · Live $${fmt(w.usdc_balance, 2)}`
+          : `Paper · ${compTag}`;
       }
 
       document.getElementById("bot-exp").textContent = `$${fmt(st.current_exposure_usd, 2)} · ${st.today_trades_count}/${cfg.max_daily_trades} tx`;
@@ -961,6 +971,7 @@
       if (!botCfgHydrated) {
         document.getElementById("sel-order-style").value = cfg.order_style || "limit_instant";
         document.getElementById("sel-auto-manage").value = cfg.auto_manage_positions !== false ? "1" : "0";
+        document.getElementById("sel-auto-compound").value = isComp ? "1" : "0";
         document.getElementById("inp-max-exp").value = cfg.max_exposure_pct || 80;
         document.getElementById("inp-interval-min").value = Math.round((cfg.scan_interval_sec || 300) / 60);
         if (cfg.capital_usd) document.getElementById("inp-cap").value = cfg.capital_usd;
@@ -1144,6 +1155,7 @@
     document.getElementById("btn-bot-save").addEventListener("click", async () => {
       const style = document.getElementById("sel-order-style").value;
       const autoManage = document.getElementById("sel-auto-manage").value === "1";
+      const autoComp = document.getElementById("sel-auto-compound").value === "1";
       const maxExp = Number(document.getElementById("inp-max-exp").value || 80);
       const intMin = Number(document.getElementById("inp-interval-min").value || 5);
       const cap = Number(document.getElementById("inp-cap").value || 100);
@@ -1153,6 +1165,7 @@
       await botPost("/api/bot/config", {
         order_style: style,
         auto_manage_positions: autoManage,
+        auto_compounding: autoComp,
         max_exposure_pct: maxExp,
         scan_interval_sec: Math.max(120, Math.round(intMin * 60)),
         capital_usd: cap,

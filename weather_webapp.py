@@ -488,7 +488,11 @@ class WeatherWebHandler(http.server.BaseHTTPRequestHandler):
                 return
             qs = urllib.parse.parse_qs(parsed.query)
             try:
-                capital = max(10.0, min(10000.0, float(qs.get("capital", ["100"])[0])))
+                use_auto_comp = qs.get("auto_compound", ["1" if TRADER.config.get("auto_compounding", True) else "0"])[0] == "1"
+                if use_auto_comp and TRADER.config.get("auto_compounding", True):
+                    capital = TRADER._effective_bankroll(refresh_live=True)
+                else:
+                    capital = max(10.0, min(10000.0, float(qs.get("capital", ["100"])[0])))
                 raw_me = int(qs.get("max_events", ["0"])[0])
                 max_events = 0 if raw_me <= 0 else max(10, min(500, raw_me))
                 model = qs.get("model", [os.environ.get("GEMINI_MODEL", "gemini-4-carbon")])[0]
