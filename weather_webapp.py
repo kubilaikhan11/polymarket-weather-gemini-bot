@@ -243,11 +243,15 @@ def run_live_analysis(
     model: str,
     force: bool = False,
     risk_profile: Optional[str] = None,
+    max_position_pct: Optional[float] = None,
 ) -> Dict[str, Any]:
     rp = str(risk_profile or TRADER.config.get("risk_profile") or "strict").strip().lower()
     if rp not in pat.VALID_RISK_PROFILES:
         rp = "strict"
-    cache_key = (round(capital, 2), max_events, model, rp)
+    pos_cap_pct = wb.clamp_max_position_pct(
+        max_position_pct if max_position_pct is not None else TRADER.config.get("max_position_pct", 10.0)
+    )
+    cache_key = (round(capital, 2), max_events, model, rp, pos_cap_pct)
     if not force:
         latest = get_latest_cached_analysis()
         if latest is not None:
@@ -265,6 +269,7 @@ def run_live_analysis(
             max_events=max_events,
             budget_usd=capital,
             risk_profile=rp,
+            max_position_pct=pos_cap_pct,
         )
         portfolio_ctx = TRADER.build_portfolio_context_for_gemini(dataset, force_audit=True)
         gemini_enabled = bool(os.environ.get("GEMINI_API_KEY", "").strip())
@@ -274,6 +279,7 @@ def run_live_analysis(
                 model=model,
                 portfolio_context=portfolio_ctx,
                 risk_profile=rp,
+                max_position_pct=pos_cap_pct,
             )
             if gemini_enabled else None
         )
@@ -284,6 +290,7 @@ def run_live_analysis(
             "gemini_enabled": gemini_enabled,
             "gemini_model": model,
             "risk_profile": rp,
+            "max_position_pct": pos_cap_pct,
             "gemini_analysis": gemini_res,
             "total_seconds": round(time.time() - t0, 2),
             "from_cache": False,
@@ -524,6 +531,8 @@ class WeatherWebHandler(http.server.BaseHTTPRequestHandler):
                 if model not in ALLOWED_MODELS:
                     model = "gemini-4-carbon"
                 risk_profile = qs.get("risk_profile", [str(TRADER.config.get("risk_profile") or "strict")])[0]
+                raw_pos_pct = qs.get("max_position_pct", [str(TRADER.config.get("max_position_pct") or 10.0)])[0]
+                max_pos_pct = wb.clamp_max_position_pct(raw_pos_pct)
                 force = qs.get("force", ["0"])[0] == "1"
                 data = run_live_analysis(
                     capital=capital,
@@ -531,6 +540,7 @@ class WeatherWebHandler(http.server.BaseHTTPRequestHandler):
                     model=model,
                     force=force,
                     risk_profile=risk_profile,
+                    max_position_pct=max_pos_pct,
                 )
                 self._send_json(200, data)
             except Exception as exc:
@@ -744,9 +754,10 @@ def main() -> None:
     auth_state = "AKTIF (Private Login)" if AUTH_ENABLED else "NONAKTIF (Dev Lokal)"
     w_state = "TERHUBUNG" if TRADER.live_client.connected else "PAPER ONLY"
     rp_state = str(TRADER.config.get("risk_profile") or "strict").upper()
+    cap_pos_state = wb.clamp_max_position_pct(TRADER.config.get("max_position_pct", 10.0))
     print(
         f"Polymarket Weather 24/7 Auto-Trader + WebApp aktif di http://0.0.0.0:{port} | "
-        f"GEMINI_API_KEY: {has_key} | AUTH: {auth_state} | WALLET: {w_state} | RISK: {rp_state}",
+        f"GEMINI_API_KEY: {has_key} | AUTH: {auth_state} | WALLET: {w_state} | RISK: {rp_state} | CAP_POS: {cap_pos_state:.0f}%",
         flush=True,
     )
     try:

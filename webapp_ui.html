@@ -333,11 +333,17 @@
               <option value="0">OFF (Plafon Tetap)</option>
             </select>
           </label>
-          <label class="muted">Profil Risiko:
-            <select id="sel-risk-profile" title="Ketat ~99% = pengaturan default saat ini (8-Gate penuh); Agresif Terukur = ambang &ge;96% +EV &amp; margin suhu lebih rapat agar peluang harian lebih banyak">
-              <option value="strict" selected>Ketat ~99% (Default)</option>
-              <option value="aggressive">Agresif Terukur (&ge;96%, +EV)</option>
+          <label class="muted">Profil Risiko (4 Mode):
+            <select id="sel-risk-profile" onchange="updateRiskAndCapPreview()" title="1. Ketat ~99% (margin 2.5°C) · 2. Agresif Terukur >=96% (margin 1.7°C, rekomendasi) · 3. Berani >=94% (margin 1.2°C, ramai) · 4. Turbo/Nekat >=91% (margin 0.6°C, risiko tinggi)">
+              <option value="strict" selected>1. Ketat ~99% (Konservatif)</option>
+              <option value="aggressive">2. Agresif Terukur (&ge;96%, +EV)</option>
+              <option value="bold">3. Berani Terukur (&ge;94%, Ramai)</option>
+              <option value="turbo">4. Turbo / Nekat (&ge;91%, Risiko Tinggi!)</option>
             </select>
+          </label>
+          <label class="muted" title="Batas maksimum 1 posisi/transaksi berdasarkan persentase TOTAL PORTOFOLIO (kas + nilai posisi aktif), bukan hanya saldo kas menganggur. Ikut auto-compounding otomatis.">Cap/Posisi (% Portofolio):
+            <input id="inp-max-pos-pct" type="number" min="2" max="50" step="1" value="10" style="width:58px" oninput="updateRiskAndCapPreview()" />
+            <span id="cap-pos-preview" class="mono" style="font-size:11px;color:var(--accent)"></span>
           </label>
           <label class="muted">Trigger Gemini:
             <select id="sel-smart-trigger" title="Penuh = audit semua kota matang tiap siklus (default); Smart Pre-Trigger = panggil Gemini hanya saat ada kandidat deterministik / posisi berubah (hemat ~90% API)">
@@ -361,6 +367,7 @@
           <button id="btn-bot-reset-paper" class="secondary" type="button">Reset Paper</button>
           <button id="btn-bot-kill" class="danger" type="button">KILL SWITCH</button>
         </div>
+        <div id="risk-mode-warning" style="display:none;margin-top:8px;padding:8px 12px;border-radius:8px;font-size:12px;line-height:1.45"></div>
         <div id="bot-toast" class="toast"></div>
 
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;margin-top:12px">
@@ -387,9 +394,9 @@
           <div id="kpi-time" class="muted">-</div>
         </div>
         <div class="card" style="margin:0">
-          <div class="muted">Lolos 8-Gate &ge;98,5%</div>
+          <div id="kpi-picks-title" class="muted">Lolos 8-Gate Firewall</div>
           <div id="kpi-picks" class="stat-val mono ok">-</div>
-          <div id="kpi-rej" class="muted">Sizing 15–40% · Likuiditas 2 Arah</div>
+          <div id="kpi-rej" class="muted">Cap 10% Portofolio · Likuiditas 2 Arah</div>
         </div>
         <div class="card" style="margin:0">
           <div class="muted">Detektor Lock-In Fisika</div>
@@ -741,7 +748,8 @@
       try {
         const autoComp = (document.getElementById("sel-auto-compound")?.value ?? "1") === "1" ? 1 : 0;
         const riskProf = document.getElementById("sel-risk-profile")?.value || "strict";
-        const res = await fetch(`/api/analyze?capital=${encodeURIComponent(cap)}&auto_compound=${autoComp}&max_events=${encodeURIComponent(evs)}&model=${encodeURIComponent(model)}&risk_profile=${encodeURIComponent(riskProf)}&force=${force ? 1 : 0}`);
+        const maxPosPct = Number(document.getElementById("inp-max-pos-pct")?.value || 10);
+        const res = await fetch(`/api/analyze?capital=${encodeURIComponent(cap)}&auto_compound=${autoComp}&max_events=${encodeURIComponent(evs)}&model=${encodeURIComponent(model)}&risk_profile=${encodeURIComponent(riskProf)}&max_position_pct=${encodeURIComponent(maxPosPct)}&force=${force ? 1 : 0}`);
         if (res.status === 401) {
           window.location.href = "/login";
           return;
@@ -762,14 +770,89 @@
       }
     }
 
+    const RISK_META = {
+      strict: {
+        label: "KETAT ~99%",
+        short: "Ketat ~99%",
+        minProb: "98,5%",
+        cityCapMax: 50,
+        warnHtml: "",
+      },
+      aggressive: {
+        label: "AGRESIF ≥96%",
+        short: "Agresif ≥96%",
+        minProb: "96,0%",
+        cityCapMax: 55,
+        warnHtml: "",
+      },
+      bold: {
+        label: "BERANI ≥94%",
+        short: "Berani ≥94%",
+        minProb: "94,0%",
+        cityCapMax: 55,
+        warnBg: "rgba(245, 158, 11, 0.14)",
+        warnBorder: "1px solid rgba(245, 158, 11, 0.45)",
+        warnColor: "#fcd34d",
+        warnHtml: "<strong>Mode 3 — Berani Terukur (&ge;94%, margin 1.2&deg;C):</strong> Frekuensi transaksi tinggi (~5–6/hari, estimasi WR ~94–95%). Pastikan <strong>Cap/Posisi &le; 10% Total Portofolio</strong> agar 1 kekalahan tetap terkendali.",
+      },
+      turbo: {
+        label: "TURBO / NEKAT ≥91%",
+        short: "Turbo ≥91%",
+        minProb: "91,0%",
+        cityCapMax: 55,
+        warnBg: "rgba(239, 68, 68, 0.15)",
+        warnBorder: "1px solid rgba(239, 68, 68, 0.5)",
+        warnColor: "#fca5a5",
+        warnHtml: "<strong>PERINGATAN RISIKO TINGGI — Mode 4 Turbo / Nekat (&ge;91%, margin 0.6&deg;C):</strong> Rentan terhadap pergeseran front cuaca &amp; kalah beruntun (estimasi WR ~91–93%). Sangat disarankan jaga <strong>Cap/Posisi 5–10% Total Portofolio</strong>!",
+      },
+    };
+
+    function getRiskMeta(key) {
+      const k = String(key || "strict").toLowerCase();
+      return RISK_META[k] || RISK_META.strict;
+    }
+
+    function updateRiskAndCapPreview() {
+      const rp = String(document.getElementById("sel-risk-profile")?.value || "strict").toLowerCase();
+      const rawPct = Number(document.getElementById("inp-max-pos-pct")?.value || 10);
+      const pct = Math.max(2, Math.min(50, isNaN(rawPct) ? 10 : rawPct));
+      const basePort = (botStatus && botStatus.effective_bankroll_usd != null)
+        ? Number(botStatus.effective_bankroll_usd)
+        : Number(document.getElementById("inp-cap")?.value || 100);
+      const usd = (basePort * pct) / 100.0;
+      const prevEl = document.getElementById("cap-pos-preview");
+      if (prevEl) {
+        prevEl.textContent = `= $${fmt(usd, 2)}`;
+        prevEl.title = `${pct}% dari Total Portofolio ($${fmt(basePort, 2)})`;
+      }
+      const warnEl = document.getElementById("risk-mode-warning");
+      const meta = getRiskMeta(rp);
+      if (warnEl) {
+        if (meta.warnHtml) {
+          warnEl.style.display = "block";
+          warnEl.style.background = meta.warnBg;
+          warnEl.style.border = meta.warnBorder;
+          warnEl.style.color = meta.warnColor;
+          warnEl.innerHTML = meta.warnHtml;
+        } else {
+          warnEl.style.display = "none";
+          warnEl.innerHTML = "";
+        }
+      }
+    }
+
     function renderData(d, trigger = "daemon") {
       const modeTag = trigger === "manual" ? "Scan Manual" : "Auto-Scan Server 5m";
       const rp = String(d.risk_profile || (botStatus && botStatus.config && botStatus.config.risk_profile) || "strict").toLowerCase();
-      const isAggr = rp === "aggressive";
-      const rpLabel = isAggr ? "AGRESIF ≥96%" : "KETAT ~99%";
-      const minProbTxt = isAggr ? "96,0%" : "98,5%";
+      const rm = getRiskMeta(rp);
+      const rpLabel = rm.label;
+      const minProbTxt = rm.minProb;
+      const posCapPct = Number(d.max_position_pct || (botStatus && botStatus.config && botStatus.config.max_position_pct) || 10);
+      const posCapUsd = (Number(d.budget_usd || 100) * posCapPct) / 100.0;
       document.getElementById("status-line").textContent =
-        `${modeTag} [${rpLabel}] · ${fmtWib(d.scanned_at_utc)} (${d.total_seconds}s · ${d.events_analyzed} kota${d.from_cache ? ", snapshot server" : ", LIVE"}) · Modal $${fmt(d.budget_usd, 0)}`;
+        `${modeTag} [${rpLabel} · Cap ${fmt(posCapPct, 0)}% = $${fmt(posCapUsd, 2)}] · ${fmtWib(d.scanned_at_utc)} (${d.total_seconds}s · ${d.events_analyzed} kota${d.from_cache ? ", snapshot server" : ", LIVE"}) · Portofolio $${fmt(d.budget_usd, 2)}`;
+      const kpiTitle = document.getElementById("kpi-picks-title");
+      if (kpiTitle) kpiTitle.textContent = `Lolos 8-Gate ≥${minProbTxt}`;
 
       const gEl = document.getElementById("kpi-gemini");
       if (d.gemini_enabled && d.gemini_analysis && d.gemini_analysis.skipped_gemini) {
@@ -795,7 +878,7 @@
       const picks = (d.gemini_analysis && Array.isArray(d.gemini_analysis.top_picks)) ? d.gemini_analysis.top_picks : [];
       const rejected = (d.gemini_analysis && Array.isArray(d.gemini_analysis.rejected_picks)) ? d.gemini_analysis.rejected_picks : [];
       document.getElementById("kpi-picks").textContent = picks.length;
-      document.getElementById("kpi-rej").textContent = rejected.length ? `${rejected.length} kandidat ditolak firewall` : `8-Gate ${rpLabel} & +EV`;
+      document.getElementById("kpi-rej").textContent = rejected.length ? `${rejected.length} kandidat ditolak firewall` : `8-Gate ${rpLabel} · Cap ${fmt(posCapPct, 0)}% ($${fmt(posCapUsd, 2)})`;
       document.getElementById("kpi-det").textContent = d.high_prob_bets_count;
 
       // Render Gemini Picks + 8-Gate Firewall Status
@@ -1066,9 +1149,11 @@
       document.getElementById("bot-exp").textContent = `$${fmt(st.current_exposure_usd, 2)} · ${txCapTxt}`;
       const autoMgrTxt = cfg.auto_manage_positions !== false ? "Auto TP/SL/Add ON" : "TP/SL/Add Saran";
       const rpVal = String(cfg.risk_profile || "strict").toLowerCase();
-      const rpTxt = rpVal === "aggressive" ? "Agresif ≥96%" : "Ketat ~99%";
-      const cityCapTxt = rpVal === "aggressive" ? "55%" : "50%";
-      document.getElementById("bot-exp-sub").textContent = `Profil ${rpTxt} · Maks Exp ${fmt(cfg.max_exposure_pct, 0)}% · Cap Kota ${cityCapTxt} · ${autoMgrTxt}`;
+      const rm = getRiskMeta(rpVal);
+      const posCapPct = Number(cfg.max_position_pct != null ? cfg.max_position_pct : (st.max_position_pct || 10));
+      const posCapUsd = st.max_position_usd != null ? Number(st.max_position_usd) : (Number(effBank || 100) * posCapPct) / 100.0;
+      const cityCapPct = Math.min(rm.cityCapMax, Math.round(posCapPct * 2));
+      document.getElementById("bot-exp-sub").textContent = `Profil ${rm.short} · Cap/Pos ${fmt(posCapPct, 0)}% ($${fmt(posCapUsd, 2)}) · Cap Kota ${cityCapPct}% · ${autoMgrTxt}`;
 
       document.getElementById("bot-tick").textContent = `#${st.tick_count} (${fmtCountdown(st.next_tick_in_sec || 0)})`;
       const sm = st.last_scan_summary || {};
@@ -1094,7 +1179,9 @@
         document.getElementById("sel-auto-manage").value = cfg.auto_manage_positions !== false ? "1" : "0";
         document.getElementById("sel-auto-compound").value = isComp ? "1" : "0";
         const selRp = document.getElementById("sel-risk-profile");
-        if (selRp) selRp.value = rpVal === "aggressive" ? "aggressive" : "strict";
+        if (selRp) selRp.value = RISK_META[rpVal] ? rpVal : "strict";
+        const inpPosCap = document.getElementById("inp-max-pos-pct");
+        if (inpPosCap) inpPosCap.value = posCapPct;
         document.getElementById("sel-smart-trigger").value = cfg.smart_gemini_trigger ? "1" : "0";
         document.getElementById("inp-max-exp").value = cfg.max_exposure_pct || 80;
         document.getElementById("inp-max-daily").value = maxTxLim;
@@ -1102,6 +1189,7 @@
         if (cfg.capital_usd) document.getElementById("inp-cap").value = cfg.capital_usd;
         botCfgHydrated = true;
       }
+      updateRiskAndCapPreview();
 
       const openOrd = st.open_orders || [];
       const hist = st.trade_history || [];
@@ -1302,6 +1390,14 @@
       const autoManage = document.getElementById("sel-auto-manage").value === "1";
       const autoComp = document.getElementById("sel-auto-compound").value === "1";
       const riskProf = document.getElementById("sel-risk-profile")?.value || "strict";
+      const rawPosCap = Number(document.getElementById("inp-max-pos-pct")?.value || 10);
+      const maxPosPct = Math.max(2, Math.min(50, isNaN(rawPosCap) ? 10 : rawPosCap));
+      const isLiveNow = botStatus && botStatus.config && botStatus.config.mode === "live";
+      if (riskProf === "turbo" && isLiveNow) {
+        if (!confirm(`KONFIRMASI MODE 4 (TURBO / NEKAT) DI LIVE:\nMargin suhu hanya 0.6°C (>=91% +EV) dengan Cap/Posisi ${maxPosPct}% Total Portofolio.\nLanjutkan simpan pengaturan?`)) {
+          return;
+        }
+      }
       const smartTrig = document.getElementById("sel-smart-trigger").value === "1";
       const maxExp = Number(document.getElementById("inp-max-exp").value || 80);
       const rawMaxTx = parseInt(document.getElementById("inp-max-daily").value, 10);
@@ -1316,6 +1412,7 @@
         auto_manage_positions: autoManage,
         auto_compounding: autoComp,
         risk_profile: riskProf,
+        max_position_pct: maxPosPct,
         smart_gemini_trigger: smartTrig,
         max_exposure_pct: maxExp,
         max_daily_trades: maxTx,

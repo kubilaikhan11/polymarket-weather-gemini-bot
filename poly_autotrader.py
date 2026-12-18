@@ -41,7 +41,7 @@ STATE_FILE = os.environ.get("BOT_STATE_FILE", "/tmp/poly_weather_autotrader_stat
 
 VALID_MODES = ("paper", "live")
 VALID_ORDER_STYLES = ("limit_instant", "maker_post_only")
-VALID_RISK_PROFILES = ("strict", "aggressive")
+VALID_RISK_PROFILES = wb.VALID_RISK_PROFILES
 
 
 def _utc_now_iso() -> str:
@@ -1008,6 +1008,7 @@ class WeatherAutoTrader:
             "model": os.environ.get("GEMINI_MODEL", "gemini-4-carbon"),
             "scan_interval_sec": int(os.environ.get("BOT_SCAN_INTERVAL_SEC", "300")),
             "max_exposure_pct": 80.0,
+            "max_position_pct": wb.clamp_max_position_pct(os.environ.get("BOT_MAX_POSITION_PCT", "10")),  # Default 10% dari TOTAL PORTOFOLIO (ekuitas = kas + posisi aktif)
             "max_daily_trades": int(os.environ.get("BOT_MAX_DAILY_TRADES", "0")),  # 0 = Tanpa Batas (Unlimited)
             "order_ttl_sec": 900,  # 15 menit auto-cancel order Limit Instant menggantung
             "maker_sniper_ttl_sec": 2700,  # 45 menit auto-cancel khusus antrian pasif Maker Sniper 0% Fee
@@ -1018,7 +1019,7 @@ class WeatherAutoTrader:
             "watchdog_sl_drop_cents": max(0.03, min(0.25, float(os.environ.get("BOT_WATCHDOG_SL_DROP", "0.06")))),
             "watchdog_sl_throttle_sec": max(60, min(900, int(os.environ.get("BOT_WATCHDOG_SL_THROTTLE_SEC", "180")))),
             "smart_gemini_trigger": os.environ.get("BOT_SMART_GEMINI_TRIGGER", "false").strip().lower() in ("1", "true", "yes", "on"),  # Default OFF (mode penuh seperti sekarang); ON = hemat ~90% API
-            "risk_profile": os.environ.get("BOT_RISK_PROFILE", "strict").strip().lower() if os.environ.get("BOT_RISK_PROFILE", "strict").strip().lower() in VALID_RISK_PROFILES else "strict",  # "strict" (default ~99%) | "aggressive" (>=96% +EV)
+            "risk_profile": os.environ.get("BOT_RISK_PROFILE", "strict").strip().lower() if os.environ.get("BOT_RISK_PROFILE", "strict").strip().lower() in VALID_RISK_PROFILES else "strict",  # "strict" | "aggressive" | "bold" | "turbo"
             "kill_switch": False,
         }
 
@@ -1988,11 +1989,12 @@ class WeatherAutoTrader:
 
     def _effective_bankroll(self, refresh_live: bool = False) -> float:
         """
-        Dasar modal (%) untuk sizing posisi & cap 50%/kota:
-          - Auto-Compounding ON (default): mengikuti 100% Total Ekuitas Live (pUSD tunai + nilai posisi aktif)
-            atau Total Ekuitas Paper (saldo paper + eksposur aktif), sehingga saat menang ($100 -> $120 -> $200)
+        Dasar modal (%) untuk sizing posisi & cap per posisi/kota — berbasis **TOTAL PORTOFOLIO** (bukan hanya saldo tersedia):
+          - Auto-Compounding ON (default): mengikuti 100% Total Portofolio Live (pUSD kas + nilai pasar posisi aktif;
+            catatan: di Polymarket CLOB open order BUY belum memotong pUSD on-chain sehingga tidak dihitung ganda)
+            atau Total Portofolio Paper (saldo paper + eksposur aktif), sehingga saat menang ($100 -> $120 -> $200)
             ukuran posisi otomatis membesar proporsional (dan mengecil otomatis jika rugi).
-          - Auto-Compounding OFF: dibatasi plafon tetap `capital_usd` (`min(capital_usd, ekuitas)`).
+          - Auto-Compounding OFF: dibatasi plafon tetap `capital_usd` (`min(capital_usd, total_portofolio)`).
         """
         cfg_cap = max(10.0, float(self.config.get("capital_usd") or 100.0))
         auto_comp = bool(self.config.get("auto_compounding", True))
@@ -2003,11 +2005,13 @@ class WeatherAutoTrader:
             bal = self.live_client.usdc_balance
             if bal is not None:
                 port = getattr(self, "_portfolio_cache", None) or {}
-                pos_val = float((port.get("pnl_summary") or {}).get("active_value_usd") or 0.0)
+                pnl_s = port.get("pnl_summary") or {}
+                pos_val = float(pnl_s.get("active_value_usd") or 0.0)
                 if pos_val <= 0.0 and self.live_client.portfolio_value:
                     pos_val = float(self.live_client.portfolio_value or 0.0)
                 if pos_val <= 0.0:
-                    pos_val = self._current_open_exposure_usd()
+                    # Fallback ke modal posisi aktif saja (JANGAN tambah open order BUY karena di Polymarket pUSD belum terpotong!)
+                    pos_val = float(pnl_s.get("active_cost_usd") or 0.0)
                 live_equity = round(max(0.0, float(bal) + max(0.0, pos_val)), 2)
                 if live_equity >= 10.0:
                     return live_equity if auto_comp else round(min(cfg_cap, live_equity), 2)
@@ -2376,18 +2380,22 @@ class WeatherAutoTrader:
             else:
                 avail_bal = float(self.paper_balance_usd)
             bankroll_base = self._effective_bankroll(refresh_live=False)
+            max_pos_pct = wb.clamp_max_position_pct(self.config.get("max_position_pct", 10.0))
+            pos_cap_frac = max_pos_pct / 100.0
+            max_pos_usd = round(bankroll_base * pos_cap_frac, 2)
 
-            # Cek Multi-Bracket Ladder City Exposure Cap real-time (maks 50% Strict / 55% Aggressive per kota)
+            # Cek Multi-Bracket Ladder City Exposure Cap real-time (proporsional terhadap cap per posisi & profil)
             lock_tag = str(pick.get("lock_verified") or "")
             is_pre_sunset = (lock_tag == "LATE_AFTERNOON_COOLING_LOCK")
-            city_cap_pct = float(rp["city_cap_pre_pct"] if is_pre_sunset else rp["city_cap_high_pct"])
+            raw_city_cap = float(rp["city_cap_pre_pct"] if is_pre_sunset else rp["city_cap_high_pct"])
+            city_cap_pct = min(raw_city_cap, pos_cap_frac * (1.5 if is_pre_sunset else 2.0))
             city_cap_usd = round(bankroll_base * city_cap_pct, 2)
             city_used_usd = self._current_city_exposure_usd(event_title, slug=ev_slug, url=str(pick.get("url") or ""))
             rem_city_usd = max(0.0, round(city_cap_usd - city_used_usd, 2))
             if rem_city_usd < 5.0:
                 return (
                     False,
-                    f"Batas kumulatif kota ({int(city_cap_pct*100)}% = ${city_cap_usd:.0f}, terpakai ${city_used_usd:.2f}) sudah penuh.",
+                    f"Batas kumulatif kota ({int(round(city_cap_pct*100))}% portofolio = ${city_cap_usd:.2f}, terpakai ${city_used_usd:.2f}) sudah penuh.",
                     None,
                 )
 
@@ -2433,9 +2441,9 @@ class WeatherAutoTrader:
                         f"Kuota kas antrian pasif Maker Sniper penuh (80% kas = ${sniper_cap_usd:.2f}, terpakai ${open_sniper_usd:.2f}; 20% disisakan untuk Taker instan).",
                         None,
                     )
-                buy_usd = min(rec_usd, free_clob_cash, rem_exp_usd, rem_city_usd, rem_sniper_usd)
+                buy_usd = min(rec_usd, max_pos_usd, free_clob_cash, rem_exp_usd, rem_city_usd, rem_sniper_usd)
             else:
-                buy_usd = min(rec_usd, free_clob_cash, rem_exp_usd, rem_city_usd)
+                buy_usd = min(rec_usd, max_pos_usd, free_clob_cash, rem_exp_usd, rem_city_usd)
             if buy_usd < 5.0:
                 return (
                     False,
@@ -2919,13 +2927,28 @@ class WeatherAutoTrader:
                 else:
                     avail_bal = float(self.paper_balance_usd)
                 bankroll_base = self._effective_bankroll(refresh_live=False)
+                max_pos_pct = wb.clamp_max_position_pct(self.config.get("max_position_pct", 10.0))
+                max_pos_usd = round(bankroll_base * (max_pos_pct / 100.0), 2)
+                cur_pos_cost = float(
+                    act_obj.get("cost_usd")
+                    or act_obj.get("current_cost_usd")
+                    or act_obj.get("initial_value_usd")
+                    or 0.0
+                )
+                if cur_pos_cost <= 0.0 and aid:
+                    port_c = getattr(self, "_portfolio_cache", None) or {}
+                    for ap in (port_c.get("active_positions") or []):
+                        if str(ap.get("asset_id") or "") == str(aid):
+                            cur_pos_cost = float(ap.get("initial_value_usd") or ap.get("current_value_usd") or 0.0)
+                            break
+                rem_pos_usd = max(0.0, round(max_pos_usd - cur_pos_cost, 2))
 
                 max_exp_pct = float(self.config.get("max_exposure_pct") or 80.0)
                 cur_exp = self._current_open_exposure_usd()
                 rem_exp = max(0.0, round(bankroll_base * (max_exp_pct / 100.0) - cur_exp, 2))
-                buy_usd = round(min(add_usd, avail_bal, rem_exp), 2)
+                buy_usd = round(min(add_usd, rem_pos_usd, avail_bal, rem_exp), 2)
                 if buy_usd < 5.0:
-                    return False, f"Dana/kuota eksposur global tidak cukup untuk ADD (${buy_usd:.2f} < $5).", None
+                    return False, f"Dana/cap posisi ({max_pos_pct:.0f}% portofolio = ${max_pos_usd:.2f}, terpakai ${cur_pos_cost:.2f}) tidak cukup untuk ADD (${buy_usd:.2f} < $5).", None
 
                 order_style = self.config.get("order_style", "limit_instant")
                 post_only = (order_style == "maker_post_only")
@@ -3198,6 +3221,7 @@ class WeatherAutoTrader:
                 self._sync_clob_anti_double_buy()
 
             eff_cap = self._effective_bankroll(refresh_live=False)
+            max_pos_pct = wb.clamp_max_position_pct(self.config.get("max_position_pct", 10.0))
 
             max_events = int(self.config.get("max_events") if self.config.get("max_events") is not None else 0)
             model = str(self.config.get("model") or "gemini-4-carbon")
@@ -3223,6 +3247,7 @@ class WeatherAutoTrader:
                 budget_usd=eff_cap,
                 risk_profile=risk_profile,
                 keep_event_slugs=keep_pos_keys,
+                max_position_pct=max_pos_pct,
             )
             portfolio_ctx = self.build_portfolio_context_for_gemini(dataset, force_audit=(trigger != "daemon_24x7"))
             gemini_enabled = bool(os.environ.get("GEMINI_API_KEY", "").strip())
@@ -3234,6 +3259,7 @@ class WeatherAutoTrader:
                     portfolio_context=portfolio_ctx,
                     smart_trigger=use_smart_trigger,
                     risk_profile=risk_profile,
+                    max_position_pct=max_pos_pct,
                 )
                 if gemini_enabled else None
             )
@@ -3508,6 +3534,8 @@ class WeatherAutoTrader:
                 self.config["capital_usd"] = max(10.0, min(10000.0, float(patch["capital_usd"])))
             if "max_exposure_pct" in patch:
                 self.config["max_exposure_pct"] = max(10.0, min(95.0, float(patch["max_exposure_pct"])))
+            if "max_position_pct" in patch:
+                self.config["max_position_pct"] = wb.clamp_max_position_pct(patch["max_position_pct"])
             if "max_daily_trades" in patch:
                 md = int(patch["max_daily_trades"])
                 self.config["max_daily_trades"] = 0 if md <= 0 else max(1, min(100, md))
@@ -3539,11 +3567,14 @@ class WeatherAutoTrader:
             trig_lbl = "SMART_HEMAT" if self.config.get("smart_gemini_trigger") else "PENUH"
             risk_lbl = str(self.config.get("risk_profile") or "strict").upper()
             eff_b = self._effective_bankroll(refresh_live=False)
+            pos_pct = wb.clamp_max_position_pct(self.config.get("max_position_pct", 10.0))
+            pos_usd = round(eff_b * (pos_pct / 100.0), 2)
             self._log(
                 "INFO",
                 f"Konfigurasi diperbarui: mode={self.config['mode'].upper()}, auto={self.config['auto_enabled']}, "
-                f"risk={risk_lbl}, manage_pos={self.config['auto_manage_positions']}, compounding={self.config.get('auto_compounding', True)} "
-                f"(basis ${eff_b:.2f}), trigger={trig_lbl}, order={self.config['order_style']}, kota={ev_lbl}, max_tx={tx_lbl}, "
+                f"risk={risk_lbl}, cap_pos={pos_pct:.0f}% (${pos_usd:.2f} dari portofolio ${eff_b:.2f}), "
+                f"manage_pos={self.config['auto_manage_positions']}, compounding={self.config.get('auto_compounding', True)}, "
+                f"trigger={trig_lbl}, order={self.config['order_style']}, kota={ev_lbl}, max_tx={tx_lbl}, "
                 f"plafon=${self.config['capital_usd']:.0f}, max_exp={self.config['max_exposure_pct']:.0f}%.",
                 category="CONFIG",
                 detail=dict(self.config),
@@ -3929,6 +3960,12 @@ class WeatherAutoTrader:
                 "geoblock": dict(self.geoblock),
                 "paper_balance_usd": round(self.paper_balance_usd, 2),
                 "effective_bankroll_usd": round(self._effective_bankroll(refresh_live=False), 2),
+                "max_position_pct": wb.clamp_max_position_pct(self.config.get("max_position_pct", 10.0)),
+                "max_position_usd": round(
+                    self._effective_bankroll(refresh_live=False)
+                    * (wb.clamp_max_position_pct(self.config.get("max_position_pct", 10.0)) / 100.0),
+                    2,
+                ),
                 "current_exposure_usd": self._current_open_exposure_usd(),
                 "today_trades_count": self._today_trade_count(),
                 "open_orders": mode_open,
