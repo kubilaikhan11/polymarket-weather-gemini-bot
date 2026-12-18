@@ -1033,6 +1033,7 @@
     };
 
     function renderPositionActions(ga) {
+      window._lastGeminiAnalysis = ga;
       const box1 = document.getElementById("gemini-pos-actions");
       const box2 = document.getElementById("tab-pos-ai-box");
       if (!box1 || !box2) return;
@@ -1045,6 +1046,11 @@
         box2.innerHTML = `<div class="muted" style="font-size:13px">Manajer Posisi Gemini 4 akan menampilkan rekomendasi <strong>HOLD / TAKE PROFIT / STOP LOSS / ADD POSITION</strong> di sini setelah siklus audit posisi aktif berjalan.</div>`;
         return;
       }
+
+      const isLiveMode = Boolean(botStatus && botStatus.config && botStatus.config.mode === "live");
+      const paperNotice = !isLiveMode
+        ? `<div class="caution" style="margin-bottom:10px;border-left-color:var(--warn)"><strong>Mode PAPER Aktif (Saran Saja):</strong> Rekomendasi TP/SL/ADD di bawah mengaudit posisi <strong>LIVE</strong> Anda namun <strong>tidak dieksekusi di PAPER</strong> agar saldo &amp; riwayat tidak membingungkan. Klik <strong>Aktifkan Mode LIVE</strong> untuk eksekusi nyata.</div>`
+        : "";
 
       const cardsHtml = acts.map((a, idx) => {
         const act = String(a.action || "HOLD").toUpperCase();
@@ -1067,7 +1073,9 @@
         }
 
         const actionBtn = act !== "HOLD"
-          ? `<button class="${btnCls}" type="button" onclick="executePosAction(${idx})">${btnLabel}</button>`
+          ? (isLiveMode
+              ? `<button class="${btnCls}" type="button" onclick="executePosAction(${idx})">${btnLabel}</button>`
+              : `<span class="badge warn">Saran LIVE Saja</span>`)
           : `<span class="badge">HOLD (Aman)</span>`;
 
         const unrCls = pnlCls(a.unrealized_pnl_usd);
@@ -1107,6 +1115,7 @@
       const fullHtml = `
         <div style="margin-top:10px">
           <div style="font-weight:700;font-size:14px;margin-bottom:8px">Keputusan Manajer Posisi Gemini 4 (${acts.length} posisi diaudit · Prioritas: SL &rarr; TP &rarr; ADD)</div>
+          ${paperNotice}
           ${cardsHtml}
           ${rejsHtml}
         </div>
@@ -1118,14 +1127,18 @@
     window.executePosAction = async function(idx) {
       const a = (window._lastPosActions || [])[idx];
       if (!a || a.action === "HOLD") return;
-      const modeLbl = (botStatus && botStatus.config && botStatus.config.mode === "live") ? "LIVE (UANG ASLI)" : "PAPER (SIMULASI)";
+      const isLiveMode = Boolean(botStatus && botStatus.config && botStatus.config.mode === "live");
+      if (!isLiveMode) {
+        showToast("Bot sedang di MODE PAPER. Aktifkan Mode LIVE terlebih dahulu untuk mengeksekusi posisi Polymarket Anda.", true);
+        return;
+      }
       let extra = "";
       if (a.action === "ADD_POSITION") {
         extra = `Tambah +$${fmt(a.add_usd, 2)} (Limit <= $${fmt(a.max_limit_price, 3)}, Total Pasca-Add $${fmt(a.post_add_total_usd, 2)})`;
       } else {
         extra = `Jual ${fmt(a.sell_pct, 0)}% (${fmt(a.sell_shares, 2)} sh) @ Limit $${fmt(a.target_price, 3)}`;
       }
-      if (!confirm(`Konfirmasi Eksekusi ${a.action} [${modeLbl}]:\n${a.title} (${a.outcome})\n${extra}?`)) return;
+      if (!confirm(`Konfirmasi Eksekusi ${a.action} [LIVE (UANG ASLI)]:\n${a.title} (${a.outcome})\n${extra}?`)) return;
       await botPost("/api/bot/execute-position-action", { action_obj: a });
       loadPortfolio(true);
     };
@@ -1459,6 +1472,7 @@
           if ([...selEv.options].some((o) => o.value === valStr)) selEv.value = valStr;
           window._evHydrated = true;
         }
+        if (window._lastGeminiAnalysis) renderPositionActions(window._lastGeminiAnalysis);
         updateAutoUi();
       }
     };

@@ -1769,6 +1769,12 @@ class WeatherAutoTrader:
                 return True, f"HOLD dipertahankan untuk {title} ({outcome}).", None
             if not aid:
                 return False, "asset_id posisi tidak ditemukan.", None
+            if mode != "live" and not bool(act_obj.get("is_paper_position")):
+                return (
+                    False,
+                    f"Bot sedang di MODE PAPER: aksi {act} pada posisi LIVE '{title}' tidak dieksekusi simulasi agar saldo PAPER tidak tercampur. Aktifkan Mode LIVE terlebih dahulu.",
+                    None,
+                )
 
             # Cooldown anti-churning 15 menit untuk TP/ADD (STOP_LOSS darurat & klik manual LEWATI cooldown!)
             cooldown = int(self.config.get("position_cooldown_sec") or 900)
@@ -2054,10 +2060,25 @@ class WeatherAutoTrader:
 
             if self.config.get("auto_enabled") and not self.config.get("kill_switch"):
                 # Prioritas 1: Eksekusi Manajemen Posisi Aktif (STOP_LOSS -> TAKE_PROFIT -> ADD_POSITION)
+                # PENTING: Posisi aktif berasal dari wallet LIVE Polymarket — JANGAN eksekusi simulasi PAPER
+                # pada posisi LIVE agar saldo PAPER tidak ketambahan uang hantu & tidak memicu cooldown LIVE!
                 if self.config.get("auto_manage_positions", True):
                     prio_order = {"STOP_LOSS": 0, "TAKE_PROFIT": 1, "ADD_POSITION": 2, "HOLD": 3}
                     for pa in sorted(pos_actions, key=lambda x: prio_order.get(x.get("action", "HOLD"), 9)):
                         if pa.get("action") == "HOLD":
+                            continue
+                        if mode != "live":
+                            info_msg = (
+                                f"Mode PAPER: Saran {pa.get('action')} untuk posisi LIVE '{pa.get('title')}' "
+                                f"hanya ditampilkan (tidak dieksekusi di PAPER). Aktifkan Mode LIVE untuk eksekusi nyata."
+                            )
+                            skipped_reasons.append(f"{pa.get('action')} (Mode PAPER — saran saja)")
+                            self._log(
+                                "INFO",
+                                info_msg,
+                                category="DECISION",
+                                detail={"action": pa.get("action"), "asset_id": pa.get("asset_id"), "mode": mode},
+                            )
                             continue
                         ok_pa, msg_pa, rec_pa = self.execute_position_action(pa, source="auto")
                         if ok_pa and rec_pa:
@@ -2393,8 +2414,8 @@ class WeatherAutoTrader:
                 "effective_bankroll_usd": round(self._effective_bankroll(refresh_live=False), 2),
                 "current_exposure_usd": self._current_open_exposure_usd(),
                 "today_trades_count": self._today_trade_count(),
-                "open_orders": list(self.open_orders),
-                "trade_history": list(self.trade_history[:40]),
+                "open_orders": [o for o in self.open_orders if o.get("mode", "paper") == self.config.get("mode", "paper")],
+                "trade_history": [t for t in self.trade_history if t.get("mode", "paper") == self.config.get("mode", "paper")][:40],
                 "logs": list(self.logs[:40]),
                 "last_scan_summary": dict(self.last_scan_summary),
             }
