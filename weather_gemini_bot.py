@@ -221,24 +221,50 @@ def calc_taker_fee(price: float, market: Dict[str, Any]) -> float:
     return rate * ((p * (1.0 - p)) ** exp)
 
 
+ALLOC_PCT_BY_LOCK = {
+    "MATHEMATICAL_LOCK": 0.40,
+    "MATHEMATICAL_LOCK_NO": 0.40,
+    "POST_SUNSET_LOCK": 0.25,
+    "LOWEST_EVENING_LOCK": 0.25,
+    "LATE_DAY_LOCK_YES": 0.25,
+    "LATE_DAY_LOCK_YES_LOWEST": 0.25,
+    "OUT_OF_RANGE_NO": 0.25,
+    "LATE_AFTERNOON_COOLING_LOCK": 0.15,
+}
+
+
+def get_alloc_pct(lock_type: str) -> float:
+    """Alokasi maks (% dari total modal) sesuai tingkat kepastian sinyal."""
+    return ALLOC_PCT_BY_LOCK.get(lock_type, 0.25)
+
+
 def simulate_buy_100(
     asks_raw: List[Dict[str, Any]],
     market: Dict[str, Any],
     budget: float = 100.0,
     max_slippage: float = 0.02,
     max_price_cap: float = 0.985,
+    bids_raw: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
-    Simulasi beli di orderbook CLOB live level-per-level dengan Slippage Guard:
-      - Menghitung full walk sampai `budget` (selama harga + fee < $1,00)
+    Simulasi beli di orderbook CLOB live level-per-level dengan 2-Sided Liquidity & Slippage Guard:
+      - Sort `asks` ascending dan `bids` descending (CLOB /books tidak selalu terurut).
+      - Menghitung `best_bid`, `bid_ask_spread`, dan `bid_depth_5c_usd` (likuiditas keluar / anti fake-ask).
       - Menghitung SAFE walk hanya pada level <= min(best_ask + max_slippage, max_price_cap)
-        agar jika di harga bagus hanya ada $5, bot menyarankan beli maksimal $5 saja (Limit Order),
-        TIDAK memaksa $100 menyapu level mahal ($0,99).
+        sesuai `budget` alokasi (tidak pernah memaksa menyapu harga mahal).
     """
     levels = sorted(
         [(float(x["price"]), float(x["size"])) for x in (asks_raw or []) if float(x["price"]) > 0 and float(x["size"]) > 0],
         key=lambda x: x[0],
     )
+    bid_levels = sorted(
+        [(float(x["price"]), float(x["size"])) for x in (bids_raw or []) if float(x["price"]) > 0 and float(x["size"]) > 0],
+        key=lambda x: x[0],
+        reverse=True,
+    )
+    best_bid = bid_levels[0][0] if bid_levels else 0.0
+    bid_depth_5c = sum(p * s for p, s in bid_levels if best_bid > 0 and p >= best_bid - 0.05 - 1e-9)
+
     if not levels:
         return {
             "fillable_100": False,
@@ -246,12 +272,15 @@ def simulate_buy_100(
             "spent_usd": 0.0,
             "fee_usd": 0.0,
             "best_ask": 0.0,
+            "best_bid": round(best_bid, 4),
+            "bid_ask_spread": 1.0,
+            "bid_depth_5c_usd": round(bid_depth_5c, 2),
             "best_depth_usd": 0.0,
             "vwap": 0.0,
             "levels_used": 0,
             "shares": 0.0,
             "payout_if_win_usd": 0.0,
-            "net_profit_if_win_usd": -100.0,
+            "net_profit_if_win_usd": -budget,
             "roi_if_win_pct": -100.0,
             "safe_limit_price": 0.0,
             "safe_buy_usd": 0.0,
@@ -263,9 +292,11 @@ def simulate_buy_100(
             "safe_roi_pct": 0.0,
             "safe_breakeven_prob_pct": 100.0,
             "top3_levels": [],
+            "safe_levels": [],
         }
 
     best_p, best_s = levels[0]
+    bid_ask_spread = round(max(0.0, best_p - best_bid), 4) if best_bid > 0 else 1.0
     safe_limit = round(min(best_p + max_slippage, max_price_cap), 4)
     top3 = [{"p": round(p, 4), "usd": round(p * s, 2)} for p, s in levels[:3]]
 
@@ -297,11 +328,13 @@ def simulate_buy_100(
     safe_cost = 0.0
     safe_fee = 0.0
     safe_total_liq = 0.0
+    safe_levels_out: List[Dict[str, float]] = []
     for p, s in levels:
         unit_fee = calc_taker_fee(p, market)
         unit_total = p + unit_fee
         if p > safe_limit + 1e-9 or unit_total >= 1.0:
             break
+        safe_levels_out.append({"price": p, "size": s})
         safe_total_liq += s * unit_total
         if safe_rem > 0.02:
             take = min(s, safe_rem / unit_total)
@@ -327,6 +360,9 @@ def simulate_buy_100(
         "spent_usd": round(spent, 2),
         "fee_usd": round(fee, 2),
         "best_ask": round(best_p, 4),
+        "best_bid": round(best_bid, 4),
+        "bid_ask_spread": bid_ask_spread,
+        "bid_depth_5c_usd": round(bid_depth_5c, 2),
         "best_depth_usd": round(best_p * best_s, 1),
         "vwap": round(vwap, 4),
         "levels_used": lv_used,
@@ -344,6 +380,7 @@ def simulate_buy_100(
         "safe_roi_pct": round((safe_profit / safe_spent) * 100.0, 2) if safe_spent > 0 else 0.0,
         "safe_breakeven_prob_pct": round(safe_breakeven_pct, 2),
         "top3_levels": top3,
+        "safe_levels": safe_levels_out,
     }
 
 
@@ -732,14 +769,17 @@ def collect_weather_intelligence(max_events: int = 40, budget_usd: float = 100.0
             if not by or not bn:
                 continue
 
-            sim_yes = simulate_buy_100(by.get("asks") or [], m, budget=budget_usd)
-            sim_no = simulate_buy_100(bn.get("asks") or [], m, budget=budget_usd)
+            sim_yes = simulate_buy_100(by.get("asks") or [], m, budget=budget_usd, bids_raw=by.get("bids") or [])
+            sim_no = simulate_buy_100(bn.get("asks") or [], m, budget=budget_usd, bids_raw=bn.get("bids") or [])
 
             brackets_summary.append({
                 "label": label,
                 "lo": lo,
                 "hi": hi,
                 "yes_ask": sim_yes["best_ask"],
+                "yes_best_bid": sim_yes["best_bid"],
+                "yes_spread": sim_yes["bid_ask_spread"],
+                "yes_bid_depth_5c_usd": sim_yes["bid_depth_5c_usd"],
                 "yes_safe_limit": sim_yes["safe_limit_price"],
                 "yes_safe_buy_usd": sim_yes["safe_buy_usd"],
                 "yes_safe_liq_usd": sim_yes["safe_total_liquidity_usd"],
@@ -749,7 +789,11 @@ def collect_weather_intelligence(max_events: int = 40, budget_usd: float = 100.0
                 "yes_safe_breakeven_pct": sim_yes["safe_breakeven_prob_pct"],
                 "yes_full_safe": sim_yes["full_budget_safe"],
                 "yes_top3": sim_yes["top3_levels"],
+                "_yes_safe_levels": sim_yes["safe_levels"],
                 "no_ask": sim_no["best_ask"],
+                "no_best_bid": sim_no["best_bid"],
+                "no_spread": sim_no["bid_ask_spread"],
+                "no_bid_depth_5c_usd": sim_no["bid_depth_5c_usd"],
                 "no_safe_limit": sim_no["safe_limit_price"],
                 "no_safe_buy_usd": sim_no["safe_buy_usd"],
                 "no_safe_liq_usd": sim_no["safe_total_liquidity_usd"],
@@ -759,6 +803,11 @@ def collect_weather_intelligence(max_events: int = 40, budget_usd: float = 100.0
                 "no_safe_breakeven_pct": sim_no["safe_breakeven_prob_pct"],
                 "no_full_safe": sim_no["full_budget_safe"],
                 "no_top3": sim_no["top3_levels"],
+                "_no_safe_levels": sim_no["safe_levels"],
+                "_fee_meta": {
+                    "feesEnabled": bool(m.get("feesEnabled")),
+                    "feeSchedule": m.get("feeSchedule") or {},
+                },
             })
 
             def _maybe_append_bet(
@@ -771,16 +820,34 @@ def collect_weather_intelligence(max_events: int = 40, budget_usd: float = 100.0
                 obs_ref_rounded: Optional[int],
                 fc_ref: Optional[float],
             ) -> None:
-                # WAJIB pakai simulasi SAFE (slippage-guarded), bukan full walk!
-                if sim["safe_buy_usd"] < 5.0 or sim["safe_net_profit_usd"] < 0.25:
+                is_math = lock_type in ("MATHEMATICAL_LOCK", "MATHEMATICAL_LOCK_NO")
+                # Layer 3: Exit Liquidity & Bid-Ask Spread Guard (untuk non-Mathematical Lock)
+                if not is_math:
+                    if sim["bid_ask_spread"] > 0.08 or sim["best_bid"] < 0.75 or sim["bid_depth_5c_usd"] < 10.0:
+                        return
+
+                # Layer 1 & 2: Alokasi % Total Modal (15% / 25% / 40%) dibatasi kedalaman `asks` CLOB
+                alloc_pct = get_alloc_pct(lock_type)
+                alloc_cap_usd = round(budget_usd * alloc_pct, 2)
+                raw_book_side = by if side == "BUY YES" else bn
+                sim_alloc = simulate_buy_100(
+                    raw_book_side.get("asks") or [],
+                    m,
+                    budget=alloc_cap_usd,
+                    bids_raw=raw_book_side.get("bids") or [],
+                )
+                min_buy = 5.0 if budget_usd >= 40.0 else 2.0
+                min_prof = 0.20 if budget_usd >= 40.0 else 0.08
+                if sim_alloc["safe_buy_usd"] < min_buy or sim_alloc["safe_net_profit_usd"] < min_prof:
                     return
-                if not (0.05 <= sim["best_ask"] <= 0.985):
+                if not (0.05 <= sim_alloc["best_ask"] <= 0.985):
                     return
-                ev_usd, ev_pct = calc_expected_value(prob, sim["safe_buy_usd"], sim["safe_net_profit_usd"])
-                edge_vs_be = round(prob - sim["safe_breakeven_prob_pct"], 2)
+                ev_usd, ev_pct = calc_expected_value(prob, sim_alloc["safe_buy_usd"], sim_alloc["safe_net_profit_usd"])
+                edge_vs_be = round(prob - sim_alloc["safe_breakeven_prob_pct"], 2)
                 # Gate EV positif & edge >= 0.8% di atas breakeven + taker fee
                 if ev_usd <= 0.0 or edge_vs_be < 0.8:
                     return
+                actual_alloc_pct = round((sim_alloc["safe_buy_usd"] / budget_usd) * 100.0, 1) if budget_usd > 0 else 0.0
                 high_prob_bets.append({
                     "event_title": ev.get("title"),
                     "slug": ev.get("slug"),
@@ -798,12 +865,18 @@ def collect_weather_intelligence(max_events: int = 40, budget_usd: float = 100.0
                     "side": side,
                     "lock_type": lock_type,
                     "est_win_prob_pct": prob,
-                    "market_price": sim["best_ask"],
-                    "breakeven_prob_pct": sim["safe_breakeven_prob_pct"],
+                    "market_price": sim_alloc["best_ask"],
+                    "best_bid": sim_alloc["best_bid"],
+                    "bid_ask_spread": sim_alloc["bid_ask_spread"],
+                    "bid_depth_5c_usd": sim_alloc["bid_depth_5c_usd"],
+                    "alloc_pct_cap": round(alloc_pct * 100.0, 0),
+                    "alloc_cap_usd": alloc_cap_usd,
+                    "alloc_pct_actual": actual_alloc_pct,
+                    "breakeven_prob_pct": sim_alloc["safe_breakeven_prob_pct"],
                     "edge_pct": edge_vs_be,
                     "ev_usd": ev_usd,
                     "ev_pct": ev_pct,
-                    "sim_100": sim,
+                    "sim_100": {k: v for k, v in sim_alloc.items() if k != "safe_levels"},
                     "metar_obs_max": round(obs_ref, 1) if obs_ref is not None else None,
                     "metar_obs_max_rounded": obs_ref_rounded,
                     "latest_temp": round(latest_temp, 1) if latest_temp is not None else None,
@@ -884,10 +957,11 @@ def collect_weather_intelligence(max_events: int = 40, budget_usd: float = 100.0
                         98.8 if ok_post else 98.6
                     )
                     tag_b = "LOCK PASCA-SUNSET" if ok_post else "LOCK SORE MENDINGIN"
+                    lock_b = "POST_SUNSET_LOCK" if ok_post else "LATE_AFTERNOON_COOLING_LOCK"
                     trend_txt = f"{trend_3h:+.1f}°{unit}" if trend_3h is not None else "-"
                     _maybe_append_bet(
                         side="BUY YES",
-                        lock_type="LATE_DAY_LOCK_YES",
+                        lock_type=lock_b,
                         prob=prob_b,
                         sim=sim_yes,
                         reason_txt=(
@@ -1204,14 +1278,11 @@ def validate_and_filter_gemini_picks(
 
         pfx = "yes" if side == "YES" else "no"
         best_ask = float(bracket_obj.get(f"{pfx}_ask") or 0.0)
+        best_bid = float(bracket_obj.get(f"{pfx}_best_bid") or 0.0)
+        bid_ask_spread = float(bracket_obj.get(f"{pfx}_spread") if bracket_obj.get(f"{pfx}_spread") is not None else (max(0.0, best_ask - best_bid) if best_bid > 0 else 1.0))
+        bid_depth_5c = float(bracket_obj.get(f"{pfx}_bid_depth_5c_usd") or 0.0)
         safe_limit = float(bracket_obj.get(f"{pfx}_safe_limit") or 0.0)
-        safe_buy_usd = float(bracket_obj.get(f"{pfx}_safe_buy_usd") or 0.0)
         safe_liq_usd = float(bracket_obj.get(f"{pfx}_safe_liq_usd") or 0.0)
-        safe_vwap = float(bracket_obj.get(f"{pfx}_safe_vwap") or 0.0)
-        safe_shares = float(bracket_obj.get(f"{pfx}_safe_shares") or 0.0)
-        safe_profit = float(bracket_obj.get(f"{pfx}_safe_profit") or 0.0)
-        safe_be_pct = float(bracket_obj.get(f"{pfx}_safe_breakeven_pct") or 100.0)
-        full_safe = bool(bracket_obj.get(f"{pfx}_full_safe"))
 
         lo = float(bracket_obj["lo"])
         hi = float(bracket_obj["hi"])
@@ -1241,6 +1312,39 @@ def validate_and_filter_gemini_picks(
             (kind == "highest" and side == "NO" and obs_max_r is not None and obs_max_r > hi)
             or (kind == "lowest" and side == "NO" and obs_min_r is not None and obs_min_r < lo)
         )
+        lock_tag = "MATHEMATICAL_LOCK" if is_math_lock else (
+            "LOWEST_EVENING_LOCK" if kind == "lowest" else (
+                "POST_SUNSET_LOCK" if after_sunset else "LATE_AFTERNOON_COOLING_LOCK"
+            )
+        )
+
+        # Layer 1 & 2: Hitung jatah % Total Modal (15% / 25% / 40%) lalu re-walk orderbook CLOB persis untuk jatah tsb!
+        total_bankroll = float(dataset.get("budget_usd") or 100.0)
+        alloc_pct = get_alloc_pct(lock_tag)
+        alloc_cap_usd = round(total_bankroll * alloc_pct, 2)
+
+        raw_safe_lvls = bracket_obj.get(f"_{pfx}_safe_levels")
+        fee_meta = bracket_obj.get("_fee_meta") or {}
+        if raw_safe_lvls:
+            sim_alloc = simulate_buy_100(raw_safe_lvls, fee_meta, budget=alloc_cap_usd)
+            safe_buy_usd = float(sim_alloc["safe_buy_usd"])
+            safe_vwap = float(sim_alloc["safe_vwap"])
+            safe_shares = float(sim_alloc["safe_shares"])
+            safe_profit = float(sim_alloc["safe_net_profit_usd"])
+            safe_be_pct = float(sim_alloc["safe_breakeven_prob_pct"])
+            full_safe = bool(sim_alloc["full_budget_safe"])
+        else:
+            # Fallback jika dipanggil dari unit test tanpa _safe_levels
+            raw_buy = float(bracket_obj.get(f"{pfx}_safe_buy_usd") or 0.0)
+            ratio = min(1.0, alloc_cap_usd / raw_buy) if raw_buy > 0 else 0.0
+            safe_buy_usd = round(raw_buy * ratio, 2)
+            safe_vwap = float(bracket_obj.get(f"{pfx}_safe_vwap") or 0.0)
+            safe_shares = round(float(bracket_obj.get(f"{pfx}_safe_shares") or 0.0) * ratio, 2)
+            safe_profit = round(float(bracket_obj.get(f"{pfx}_safe_profit") or 0.0) * ratio, 2)
+            safe_be_pct = float(bracket_obj.get(f"{pfx}_safe_breakeven_pct") or 100.0)
+            full_safe = safe_buy_usd >= alloc_cap_usd * 0.98
+
+        actual_alloc_pct = round((safe_buy_usd / total_bankroll) * 100.0, 1) if total_bankroll > 0 else 0.0
 
         reasons_fail: List[str] = []
 
@@ -1248,8 +1352,10 @@ def validate_and_filter_gemini_picks(
         if ai_prob < min_win_prob_pct:
             reasons_fail.append(f"Probabilitas {ai_prob:.1f}% < ambang ketat {min_win_prob_pct:.1f}%")
 
-        # Gate 2: Likuiditas aman & profit minimum (dari CLOB live, bukan klaim LLM)
-        if safe_buy_usd < 5.0 or safe_profit < 0.25 or best_ask <= 0.0 or best_ask > 0.985:
+        # Gate 2: Likuiditas aman & profit minimum sesuai alokasi % modal
+        min_buy = 5.0 if total_bankroll >= 40.0 else 2.0
+        min_prof = 0.20 if total_bankroll >= 40.0 else 0.08
+        if safe_buy_usd < min_buy or safe_profit < min_prof or best_ask <= 0.0 or best_ask > 0.985:
             reasons_fail.append(f"Likuiditas aman (${safe_buy_usd:.2f}) atau profit (${safe_profit:.2f}) terlalu kecil / ask ${best_ask:.3f} > $0.985")
 
         # Gate 3: Expected Value positif & margin edge vs breakeven + taker fee
@@ -1320,6 +1426,15 @@ def validate_and_filter_gemini_picks(
                         f"Margin lowest ke prakiraan multi-model terlalu sempit (< 2.5°C)"
                     )
 
+        # Gate 8: Exit Liquidity & Bid-Ask Spread Guard (anti fake-ask / buku kosong untuk non-Math Lock)
+        if not is_math_lock:
+            if bid_ask_spread > 0.08:
+                reasons_fail.append(f"Spread terlalu lebar (${bid_ask_spread:.3f} > $0.080; bid ${best_bid:.3f} vs ask ${best_ask:.3f}) — risiko fake-ask/tidak likuid")
+            elif best_bid < 0.75:
+                reasons_fail.append(f"Best Bid terlalu rendah (${best_bid:.3f} < $0.75) — tidak didukung konsensus sisi jual")
+            if bid_depth_5c < 10.0:
+                reasons_fail.append(f"Likuiditas keluar (Bid 5¢) terlalu tipis (${bid_depth_5c:.1f} < $10) — sulit cut-loss jika cuaca berubah")
+
         if reasons_fail:
             rejected.append({
                 "event_title": ev.get("event_title"),
@@ -1328,11 +1443,13 @@ def validate_and_filter_gemini_picks(
                 "action": action_norm,
                 "ai_prob_pct": ai_prob,
                 "best_ask": best_ask,
+                "best_bid": best_bid,
+                "bid_ask_spread": bid_ask_spread,
                 "reject_reason": " · ".join(reasons_fail),
             })
             continue
 
-        # LOLOS SEMUA 7 GATE! Timpa semua angka finansial dari simulasi CLOB live
+        # LOLOS SEMUA 8 GATE! Timpa semua angka finansial dari simulasi CLOB live sesuai alokasi % modal
         verified.append({
             "rank": len(verified) + 1,
             "event_title": ev.get("event_title"),
@@ -1341,14 +1458,16 @@ def validate_and_filter_gemini_picks(
             "hours_remaining": ev.get("hours_remaining"),
             "bracket": bracket_obj["label"],
             "action": action_norm,
-            "lock_verified": "MATHEMATICAL_LOCK" if is_math_lock else (
-                "LOWEST_EVENING_LOCK" if kind == "lowest" else (
-                    "POST_SUNSET_LOCK" if after_sunset else "LATE_AFTERNOON_COOLING_LOCK"
-                )
-            ),
+            "lock_verified": lock_tag,
             "win_probability_pct": round(ai_prob, 1),
             "vwap_price": round(safe_vwap, 4),
             "max_limit_price": round(safe_limit, 4),
+            "best_bid": round(best_bid, 4),
+            "bid_ask_spread": round(bid_ask_spread, 4),
+            "bid_depth_5c_usd": round(bid_depth_5c, 2),
+            "alloc_pct_cap": round(alloc_pct * 100.0, 0),
+            "alloc_cap_usd": alloc_cap_usd,
+            "alloc_pct_actual": actual_alloc_pct,
             "recommended_buy_usd": round(safe_buy_usd, 2),
             "safe_liquidity_usd": round(safe_liq_usd, 2),
             "shares_to_buy": round(safe_shares, 2),
@@ -1361,7 +1480,8 @@ def validate_and_filter_gemini_picks(
             "risk_level": "Sangat Rendah" if (is_math_lock or ai_prob >= 99.0) else "Rendah",
             "reasoning_id": raw_p.get("reasoning_id") or "",
             "caution_id": raw_p.get("caution_id") or (
-                f"Pasang Limit Order maks ${safe_limit:.3f} (breakeven+fee {safe_be_pct:.1f}%, EV {ev_usd:+.2f} USD)."
+                f"Alokasi {actual_alloc_pct:.1f}% dari modal ${total_bankroll:.0f} (maks {int(alloc_pct*100)}%). "
+                f"Limit Order <= ${safe_limit:.3f}, spread ${bid_ask_spread:.3f}, bid depth ${bid_depth_5c:.0f}."
             ),
         })
 
@@ -1370,8 +1490,8 @@ def validate_and_filter_gemini_picks(
     parsed["guard_min_prob_pct"] = min_win_prob_pct
     if not verified and rejected:
         parsed["summary_id"] = (
-            f"Firewall Akurasi 99% aktif: {len(rejected)} kandidat awal ditolak otomatis karena belum memenuhi "
-            f"syarat ketat (margin multi-model ECMWF/GFS >= 2,5°C, jendela matang, konsensus pasar, atau +EV). "
+            f"8-Gate Firewall Akurasi 99% aktif: {len(rejected)} kandidat awal ditolak otomatis karena belum memenuhi "
+            f"syarat ketat (margin ECMWF/GFS >= 2,5°C, jendela matang, spread <= 8¢ & bid depth >= $10, atau +EV). "
             f"Saran saat ini: TAHAN MODAL (0 transaksi) sampai muncul lock-in valid."
         )
     return parsed
@@ -1379,11 +1499,21 @@ def validate_and_filter_gemini_picks(
 
 def _event_has_tradable_bracket(ev: Dict[str, Any]) -> bool:
     for b in ev.get("brackets") or []:
-        if (b.get("yes_safe_buy_usd", 0) >= 5.0 and b.get("yes_safe_profit", 0) >= 0.25 and 0.05 <= b.get("yes_ask", 0) <= 0.985):
+        if (b.get("yes_safe_buy_usd", 0) >= 5.0 and b.get("yes_safe_profit", 0) >= 0.20 and 0.05 <= b.get("yes_ask", 0) <= 0.985):
             return True
-        if (b.get("no_safe_buy_usd", 0) >= 5.0 and b.get("no_safe_profit", 0) >= 0.25 and 0.05 <= b.get("no_ask", 0) <= 0.985):
+        if (b.get("no_safe_buy_usd", 0) >= 5.0 and b.get("no_safe_profit", 0) >= 0.20 and 0.05 <= b.get("no_ask", 0) <= 0.985):
             return True
     return False
+
+
+def _strip_internal_event_fields(ev: Dict[str, Any]) -> Dict[str, Any]:
+    """Hapus field internal (`_*`) sebelum mengirim JSON ke Gemini agar hemat token."""
+    out = dict(ev)
+    out["brackets"] = [
+        {k: v for k, v in b.items() if not k.startswith("_")}
+        for b in (ev.get("brackets") or [])
+    ]
+    return out
 
 
 def call_gemini_analyzer(dataset: Dict[str, Any], model: str = "gemini-4-carbon") -> Optional[Dict[str, Any]]:
@@ -1393,7 +1523,8 @@ def call_gemini_analyzer(dataset: Dict[str, Any], model: str = "gemini-4-carbon"
       Lowest >=18:00 lokal, atau Lock Matematis 24j) DAN memiliki bracket likuid yang masih menguntungkan.
     - Jika 0 kandidat matang, LEWATI panggilan Gemini API (hemat 100% kuota API!).
     - Mengirim `metar_raw_last3` (arah angin, gust, awan, QNH), profil awan/angin/tekanan sisa jam,
-      dan 3 model ensemble (ECMWF + GFS + Best Match) agar Gemini 4 Carbon bertindak sebagai Veto Auditor.
+      2-sided orderbook liquidity (`best_bid`, `spread`, `bid_depth_5c_usd`), dan 3 model ensemble
+      (ECMWF + GFS + Best Match) agar Gemini 4 Carbon bertindak sebagai Veto Auditor.
     """
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
@@ -1422,17 +1553,17 @@ def call_gemini_analyzer(dataset: Dict[str, Any], model: str = "gemini-4-carbon"
 
     compact_payload = {
         "scanned_at_utc": dataset["scanned_at_utc"],
-        "budget_usd": dataset["budget_usd"],
+        "total_bankroll_usd": dataset["budget_usd"],
         "pre_detected_high_prob": dataset["high_prob_bets"][:10],
-        "mature_candidates_only": mature_candidates[:12],
+        "mature_candidates_only": [_strip_internal_event_fields(e) for e in mature_candidates[:12]],
     }
 
     prompt = (
         "Kamu adalah Chief Quantitative Risk & Meteorological Veto Auditor untuk Polymarket Weather Markets.\n"
-        "MISI UTAMA: PELESTARIAN MODAL. Pada harga beli $0.90-$0.98, 1 kekalahan (-$100) menghapus 10-40 kemenangan.\n"
+        "MISI UTAMA: PELESTARIAN MODAL. `total_bankroll_usd` adalah TOTAL MODAL KESELURUHAN (JANGAN all-in 100% di 1 kota!).\n"
         "Tugasmu BUKAN memaksakan rekomendasi, melainkan MENCARI RED-FLAG / ALASAN VETO pada kandidat matang di bawah ini!\n"
-        "Jika TIDAK ADA peluang yang benar-benar >= 98.5% dengan +EV kokoh, WAJIB kembalikan `\"top_picks\": []`.\n\n"
-        "ATURAN RESOLUSI & VETO METEOROLOGI WAJIB:\n"
+        "Jika TIDAK ADA peluang yang benar-benar >= 98.5% dengan +EV kokoh dan likuiditas dua arah sehat, WAJIB kembalikan `\"top_picks\": []`.\n\n"
+        "ATURAN RESOLUSI, LIKUIDITAS 2 ARAH, POSITION SIZING & VETO METEOROLOGI WAJIB:\n"
         "1. Resolusi resmi: routine METAR `aviationweather.gov` (SPECI diabaikan), grup T+8 digit (0.1°C) mengalahkan body TT/DD, "
         "pembulatan half-up (16.5->17, -8.5->-8), resolve saat METAR pertama hari berikutnya terbit.\n"
         "2. AUDIT `metar_raw_last3`, `wind_dir_now_deg`, `wind_dir_rem_shift_deg`, `cloud_rem_min_pct`..`cloud_rem_max_pct`, "
@@ -1447,11 +1578,15 @@ def call_gemini_analyzer(dataset: Dict[str, Any], model: str = "gemini-4-carbon"
         "   - `LOWEST` BUY YES: Fokus jendela emas malam 18:00-23:59 lokal (sisa <= 6j), suhu malam & worst-case terdingin 3 model >= 2.2°C di atas minimum subuh, pasar >= $0.80.\n"
         "   - LOCK MATEMATIS 99.5%+ (24 jam): `metar_obs_max_rounded > hi` (highest BUY NO) atau `metar_obs_min_rounded < lo` (lowest BUY NO).\n"
         "4. MULTI-MODEL CONSENSUS (ECMWF + GFS + best_match): VETO jika `model_spread_c > 2.2°C`, atau jika ada bias model 2-3°C terhadap observasi METAR aktual!\n"
-        "5. PROTEKSI SLIPPAGE & +EV: Wajib pakai `safe_buy_usd >= 5`, `safe_profit >= 0.25`, dan `win_probability_pct - safe_breakeven_pct >= 0.8%`.\n\n"
-        "Pilih 0 sampai 5 saran TERBAIK yang lolos semua Veto meteorologi dan +EV (boleh 0 jika semua ada red-flag!).\n"
+        "5. LIKUIDITAS 2 ARAH & ANTI FAKE-ASK (WAJIB untuk non-Lock Matematis): Cek `yes_spread`/`no_spread`, `yes_best_bid`/`no_best_bid`, "
+        "dan `yes_bid_depth_5c_usd`/`no_bid_depth_5c_usd`. VETO jika `spread > $0.08`, `best_bid < $0.75`, atau `bid_depth_5c_usd < $10`!\n"
+        "6. SMART POSITION SIZING (% dari `total_bankroll_usd`, dibatasi likuiditas CLOB `safe_liq_usd`):\n"
+        "   - Lock Matematis: maks 40% total modal; Pasca-Sunset / Lowest Malam: maks 25%; Pra-Sunset Sore: maks 15%.\n"
+        "   - `recommended_buy_usd` = min(jatah %, safe_liq_usd). Wajib +EV (`win_probability_pct - safe_breakeven_pct >= 0.8%`).\n\n"
+        "Pilih 0 sampai 5 saran TERBAIK yang lolos semua Veto meteorologi, likuiditas 2 arah, dan +EV.\n"
         "Jawab HANYA dalam JSON ketat:\n"
         "{\n"
-        '  "summary_id": "ringkasan audit Veto pada kandidat matang (sebutkan red-flag awan/angin/tekanan/bias model jika ada, 2-3 kalimat)",\n'
+        '  "summary_id": "ringkasan audit Veto pada kandidat matang (sebutkan red-flag awan/angin/tekanan/spread/bias model jika ada, 2-3 kalimat)",\n'
         '  "top_picks": [\n'
         "    {\n"
         '      "rank": 1,\n'
@@ -1464,13 +1599,13 @@ def call_gemini_analyzer(dataset: Dict[str, Any], model: str = "gemini-4-carbon"
         '      "win_probability_pct": 99.3,\n'
         '      "vwap_price": 0.96,\n'
         '      "max_limit_price": 0.98,\n'
-        '      "recommended_buy_usd": 100.0,\n'
-        '      "safe_liquidity_usd": 455.6,\n'
-        '      "shares_to_buy": 104.1,\n'
+        '      "recommended_buy_usd": 25.0,\n'
+        '      "safe_liquidity_usd": 145.6,\n'
+        '      "shares_to_buy": 26.0,\n'
         '      "fillable_budget": true,\n'
-        '      "est_net_profit_usd": 4.13,\n'
+        '      "est_net_profit_usd": 1.04,\n'
         '      "risk_level": "Sangat Rendah | Rendah",\n'
-        '      "reasoning_id": "analisis berbasis rawOb METAR, arah angin/awan/tekanan, 3 model ECMWF/GFS, breakeven+fee, dan orderbook",\n'
+        '      "reasoning_id": "analisis berbasis rawOb METAR, arah angin/awan/tekanan, 3 model ECMWF/GFS, likuiditas bid/ask & spread, dan alokasi % modal",\n'
         '      "caution_id": "risiko sisa (pembulatan 0.5°, T-group, revisi COR, atau batas Limit Order)"\n'
         "    }\n"
         "  ]\n"
@@ -1523,33 +1658,34 @@ def call_gemini_analyzer(dataset: Dict[str, Any], model: str = "gemini-4-carbon"
 def print_weather_report(dataset: Dict[str, Any], gemini_res: Optional[Dict[str, Any]]) -> None:
     print("=" * 82)
     print(
-        f"POLYMARKET WEATHER BOT (24 JAM · STRICT 99% GATE) | {dataset['scanned_at_utc']} | {dataset['scan_seconds']}s | "
-        f"Event Dianalisis: {dataset['events_analyzed']}"
+        f"POLYMARKET WEATHER BOT (24 JAM · 8-GATE 99% + SIZING) | {dataset['scanned_at_utc']} | {dataset['scan_seconds']}s | "
+        f"Event: {dataset['events_analyzed']} (Matang: {dataset.get('mature_events_count', 0)})"
     )
     print("=" * 82)
 
     if gemini_res and not gemini_res.get("error"):
-        print(f"\n>>> HASIL ANALISA GEMINI AI ({gemini_res.get('model_used')}) + 7-GATE FIREWALL <<<")
+        print(f"\n>>> HASIL ANALISA GEMINI AI ({gemini_res.get('model_used')}) + 8-GATE FIREWALL <<<")
         print("Ringkasan:", gemini_res.get("summary_id", ""))
         picks = gemini_res.get("top_picks") or []
         if not picks:
-            print("  [TAHAN MODAL] 0 rekomendasi lolos standar ketat >= 98.5% + EV positif.")
+            print("  [TAHAN MODAL] 0 rekomendasi lolos standar ketat >= 98.5% + likuiditas 2 arah + EV positif.")
         for i, p in enumerate(picks, 1):
-            rec_usd = p.get("recommended_buy_usd", dataset["budget_usd"])
+            rec_usd = p.get("recommended_buy_usd", 0.0)
             lim_p = p.get("max_limit_price", p.get("vwap_price"))
             safe_liq = p.get("safe_liquidity_usd", "-")
             print(
                 f"\n  #{p.get('rank', i)} [{p.get('action')} · {p.get('lock_verified', 'VERIFIED')}] {p.get('event_title')} — '{p.get('bracket')}' ({p.get('icao')}, sisa {p.get('hours_remaining')}j)\n"
                 f"     Win Prob   : {p.get('win_probability_pct')}% (Breakeven+Fee: {p.get('breakeven_prob_pct')}%, EV: {p.get('ev_usd'):+.2f} USD / {p.get('ev_pct'):+.2f}%)\n"
-                f"     Limit Max  : ${lim_p} (VWAP ${p.get('vwap_price')}) | Saran Beli: ${rec_usd} ({p.get('shares_to_buy')} sh) | Likuiditas Aman: ${safe_liq}\n"
-                f"     Profit     : +${p.get('est_net_profit_usd')} (berdasar nominal aman) | Risiko: {p.get('risk_level')}\n"
+                f"     Alokasi    : ${rec_usd} ({p.get('alloc_pct_actual')}% dari total modal ${dataset['budget_usd']:.0f}, maks {int(p.get('alloc_pct_cap', 25))}%) | Limit <= ${lim_p} ({p.get('shares_to_buy')} sh)\n"
+                f"     Likuiditas : Ask Aman ${safe_liq} | Bid 5¢ ${p.get('bid_depth_5c_usd', '-')} | Spread ${p.get('bid_ask_spread', '-')}\n"
+                f"     Profit     : +${p.get('est_net_profit_usd')} (berdasar nominal alokasi) | Risiko: {p.get('risk_level')}\n"
                 f"     Alasan     : {p.get('reasoning_id')}\n"
                 f"     Waspada    : {p.get('caution_id')}\n"
                 f"     Link       : {p.get('url')}"
             )
         rej = gemini_res.get("rejected_picks") or []
         if rej:
-            print(f"\n  [Firewall Menolak {len(rej)} Kandidat Berisiko]:")
+            print(f"\n  [8-Gate Firewall Menolak {len(rej)} Kandidat Berisiko]:")
             for r in rej:
                 print(f"    - TOLAK [{r.get('action')}] {r.get('event_title')} '{r.get('bracket')}': {r.get('reject_reason')}")
     elif gemini_res and gemini_res.get("error"):
@@ -1557,9 +1693,9 @@ def print_weather_report(dataset: Dict[str, Any], gemini_res: Optional[Dict[str,
     else:
         print("\n[Info] GEMINI_API_KEY belum diatur di .env — menampilkan hasil Detektor Meteorologi + METAR Resmi:")
 
-    print(f"\n>>> DETEKTOR LOCK-IN KETAT (>= 98.5% + EV POSITIF · Modal ${dataset['budget_usd']:.0f}) <<<")
+    print(f"\n>>> DETEKTOR LOCK-IN KETAT (>= 98.5% + SIZING + LIKUIDITAS 2 ARAH · Total Modal ${dataset['budget_usd']:.0f}) <<<")
     if not dataset["high_prob_bets"]:
-        print("  Belum ditemukan bet lock-in dengan margin fisika 99% & EV positif saat ini.")
+        print("  Belum ditemukan bet lock-in dengan margin fisika 99%, likuiditas 2 arah sehat & EV positif saat ini.")
         return
 
     for i, b in enumerate(dataset["high_prob_bets"][:10], 1):
@@ -1570,8 +1706,8 @@ def print_weather_report(dataset: Dict[str, Any], gemini_res: Optional[Dict[str,
             f"   Data Cuaca  : METAR={b['metar_obs_max']}°{b['unit']} (bulat {b['metar_obs_max_rounded']}°{b['unit']}) | "
             f"Terbaru={b['latest_temp']}°{b['unit']} | Worst-Case 3 Model={b['fc_rem_max']}°{b['unit']} (Spread {b['model_spread_c']}°C)\n"
             f"   Peluang/EV  : Est. Menang {b['est_win_prob_pct']}% vs Breakeven+Fee {b['breakeven_prob_pct']}% (Edge {b['edge_pct']:+.1f}%, EV {b['ev_usd']:+.2f} USD)\n"
-            f"   Order Aman  : Beli ${s['safe_buy_usd']} @ Limit <= ${s['safe_limit_price']} (VWAP ${s['safe_vwap']}, {s['safe_shares']} sh, Fee ${s['safe_fee_usd']}) -> "
-            f"PROFIT BERSIH: +${s['safe_net_profit_usd']:.2f} (+{s['safe_roi_pct']}%)\n"
+            f"   Order Aman  : Beli ${s['safe_buy_usd']} ({b.get('alloc_pct_actual')}% modal, maks {int(b.get('alloc_pct_cap', 25))}%) @ Limit <= ${s['safe_limit_price']} "
+            f"(Spread ${b.get('bid_ask_spread')}, Bid5¢ ${b.get('bid_depth_5c_usd')}) -> PROFIT BERSIH: +${s['safe_net_profit_usd']:.2f} (+{s['safe_roi_pct']}%)\n"
             f"   Alasan      : {b['reason']}\n"
             f"   Link        : {b['url']}"
         )
@@ -1580,9 +1716,9 @@ def print_weather_report(dataset: Dict[str, Any], gemini_res: Optional[Dict[str,
 def main() -> None:
     load_dotenv_simple(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
-    parser = argparse.ArgumentParser(description="Polymarket 24h Weather Bot + Gemini 4 Carbon Strict 99% Analyzer")
+    parser = argparse.ArgumentParser(description="Polymarket 24h Weather Bot + Gemini 4 Carbon 8-Gate 99% Analyzer")
     parser.add_argument("--max-events", type=int, default=35, help="Jumlah event cuaca teraktif (default: 35)")
-    parser.add_argument("--capital", type=float, default=100.0, help="Simulasi modal USD (default: 100)")
+    parser.add_argument("--capital", type=float, default=100.0, help="Total modal bankroll USD (default: 100)")
     parser.add_argument("--gemini-model", type=str, default="gemini-4-carbon", help="Model Gemini API (default: gemini-4-carbon)")
     parser.add_argument("--watch", action="store_true", help="Pantau berkala terus-menerus")
     parser.add_argument("--interval", type=int, default=120, help="Interval scan detik saat --watch (default: 120)")
@@ -1596,8 +1732,11 @@ def main() -> None:
         print_weather_report(dataset, gemini_res)
 
         if args.json_out:
+            # Bersihkan internal _* sebelum tulis JSON
+            clean_ds = dict(dataset)
+            clean_ds["events"] = [_strip_internal_event_fields(e) for e in dataset.get("events", [])]
             with open(args.json_out, "w", encoding="utf-8") as f:
-                json.dump(dataset, f, indent=2, ensure_ascii=False)
+                json.dump(clean_ds, f, indent=2, ensure_ascii=False)
 
         if not args.watch:
             break

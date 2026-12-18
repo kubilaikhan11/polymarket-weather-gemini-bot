@@ -243,6 +243,7 @@ def run_live_analysis(capital: float, max_events: int, model: str, force: bool =
 
         result = {
             **dataset,
+            "events": [wb._strip_internal_event_fields(e) for e in dataset.get("events", [])],
             "gemini_enabled": gemini_enabled,
             "gemini_model": model,
             "gemini_analysis": gemini_res,

@@ -112,12 +112,12 @@
   <div class="wrap">
     <header>
       <div>
-        <div class="muted">Polymarket Live Weather &lt;24 Jam &middot; METAR Resmi + Ensemble ECMWF/GFS + 7-Gate 99% Firewall</div>
+        <div class="muted">Polymarket Live Weather &lt;24 Jam &middot; METAR Resmi + Ensemble ECMWF/GFS + 8-Gate Firewall &amp; Sizing</div>
         <h1>Radar Cuaca 24-Jam &amp; Gemini 4 Carbon</h1>
         <div id="status-line" class="muted mono">Memuat scan live pertama...</div>
       </div>
       <div class="controls">
-        <label class="muted">Modal ($)
+        <label class="muted">Total Modal ($)
           <input id="inp-cap" type="number" min="10" max="10000" step="10" value="100" style="width:82px" />
         </label>
         <label class="muted">Kota
@@ -156,20 +156,20 @@
         <div id="kpi-time" class="muted">-</div>
       </div>
       <div class="card" style="margin:0">
-        <div class="muted">Lolos Firewall &ge;98,5%</div>
+        <div class="muted">Lolos 8-Gate &ge;98,5%</div>
         <div id="kpi-picks" class="stat-val mono ok">-</div>
-        <div id="kpi-rej" class="muted">7-Gate Anti-Rugi &amp; +EV</div>
+        <div id="kpi-rej" class="muted">Sizing 15–40% · Likuiditas 2 Arah</div>
       </div>
       <div class="card" style="margin:0">
         <div class="muted">Detektor Lock-In Fisika</div>
         <div id="kpi-det" class="stat-val mono">-</div>
-        <div class="muted">METAR + Ensemble ECMWF/GFS</div>
+        <div class="muted">METAR + Ensemble + Bid/Ask Guard</div>
       </div>
     </section>
 
     <section id="gemini-section" class="card">
-      <h2>Saran Pembelian Terverifikasi — Gemini 4 + 7-Gate 99% Firewall</h2>
-      <div id="gemini-summary" class="banner">Sedang menarik data METAR resmi, Ensemble 3 Model (ECMWF + GFS + Best Match), orderbook CLOB, lalu diaudit oleh Gemini 4 Carbon...</div>
+      <h2>Saran Pembelian Terverifikasi — Gemini 4 + 8-Gate Firewall (Sizing &amp; Likuiditas)</h2>
+      <div id="gemini-summary" class="banner">Sedang menarik data METAR resmi, Ensemble 3 Model (ECMWF + GFS + Best Match), orderbook Bid/Ask CLOB, lalu diaudit oleh Gemini 4 Carbon...</div>
       <div id="gemini-picks"></div>
       <div id="gemini-rejected"></div>
     </section>
@@ -330,10 +330,14 @@
           picksEl.innerHTML = `<div class="caution" style="border-left-color:var(--primary);color:var(--fg)"><strong>TAHAN MODAL (0 Transaksi):</strong> Belum ada market cuaca yang lolos Veto Meteorologi + 7-Gate Firewall Akurasi &ge;98,5% + EV positif detik ini. Auto-scan 5 menit akan terus memantau hingga muncul peluang lock-in valid.</div>`;
         } else {
           picksEl.innerHTML = picks.map((p, i) => {
-            const recUsd = p.recommended_buy_usd != null ? Number(p.recommended_buy_usd) : Number(d.budget_usd);
+            const allocCap = p.alloc_cap_usd != null ? Number(p.alloc_cap_usd) : Number(d.budget_usd) * 0.25;
+            const recUsd = p.recommended_buy_usd != null ? Number(p.recommended_buy_usd) : allocCap;
+            const allocPctAct = p.alloc_pct_actual != null ? Number(p.alloc_pct_actual) : (Number(d.budget_usd) > 0 ? (recUsd / Number(d.budget_usd)) * 100 : 0);
+            const allocPctCap = p.alloc_pct_cap != null ? Number(p.alloc_pct_cap) : 25;
             const limPrice = p.max_limit_price != null ? p.max_limit_price : p.vwap_price;
-            const thinWarn = recUsd < Number(d.budget_usd) * 0.95
-              ? `<div class="caution" style="margin-bottom:10px;border-left-color:var(--error)"><strong>Proteksi Slippage Aktif:</strong> Di harga wajar (&le; $${fmt(limPrice, 3)}) orderbook hanya menampung <strong>$${fmt(recUsd, 2)}</strong>. Pasang <strong>Limit Order</strong> di $${fmt(limPrice, 3)} untuk maks $${fmt(recUsd, 2)} saja — JANGAN paksa $${fmt(d.budget_usd, 0)} pakai Market Order!</div>`
+            const spreadCents = p.bid_ask_spread != null ? fmt(Number(p.bid_ask_spread) * 100, 1) + "¢" : "-";
+            const thinWarn = recUsd < allocCap * 0.95
+              ? `<div class="caution" style="margin-bottom:10px;border-left-color:var(--error)"><strong>Proteksi Slippage Aktif:</strong> Jatah alokasi ${fmt(allocPctCap, 0)}% = $${fmt(allocCap, 2)}, tetapi di harga wajar (&le; $${fmt(limPrice, 3)}) orderbook hanya menampung <strong>$${fmt(recUsd, 2)}</strong>. Pasang <strong>Limit Order</strong> maks $${fmt(recUsd, 2)} saja!</div>`
               : "";
             const evBadge = p.ev_usd != null
               ? `<span class="badge mono ok">EV ${Number(p.ev_usd) >= 0 ? "+" : ""}$${fmt(p.ev_usd, 2)} (${fmt(p.ev_pct, 2)}%)</span>`
@@ -345,6 +349,7 @@
                   <span class="badge ok">#${p.rank || i + 1} · ${p.action} '${p.bracket}'</span>
                   <span class="badge mono">${p.icao || "-"} · Sisa ${fmt(p.hours_remaining, 1)} jam</span>
                   <span class="badge">${p.lock_verified || p.risk_level || "VERIFIED"}</span>
+                  <span class="badge mono">Alokasi ${fmt(allocPctAct, 1)}% (Maks ${fmt(allocPctCap, 0)}%)</span>
                   ${evBadge}
                   <h2 style="margin-top:8px">${p.event_title}</h2>
                 </div>
@@ -357,16 +362,16 @@
                   <div class="stat-val mono ok">${fmt(p.win_probability_pct, 1)}% <span class="muted" style="font-size:12px">(BE ${fmt(p.breakeven_prob_pct, 1)}%)</span></div>
                 </div>
                 <div class="mini">
-                  <div class="muted">Saran Beli Aman (Limit &le; $${fmt(limPrice, 3)})</div>
+                  <div class="muted">Saran Beli (${fmt(allocPctAct, 1)}% Modal · Limit &le; $${fmt(limPrice, 3)})</div>
                   <div class="stat-val mono" style="font-size:17px">$${fmt(recUsd, 2)} <span class="muted">(${fmt(p.shares_to_buy, 1)} sh)</span></div>
                 </div>
                 <div class="mini">
-                  <div class="muted">Est. Profit Bersih (Nominal Aman)</div>
+                  <div class="muted">Est. Profit Bersih (Sesuai Alokasi)</div>
                   <div class="stat-val mono ok">+$${fmt(p.est_net_profit_usd, 2)}</div>
                 </div>
                 <div class="mini">
-                  <div class="muted">Likuiditas &amp; Spread 3-Model</div>
-                  <div class="stat-val mono" style="font-size:16px">$${fmt(p.safe_liquidity_usd, 1)} <span class="muted" style="font-size:12px">(±${fmt(p.model_spread_c, 1)}°C)</span></div>
+                  <div class="muted">Likuiditas Ask / Bid 5¢ &amp; Spread</div>
+                  <div class="stat-val mono" style="font-size:15px">$${fmt(p.safe_liquidity_usd, 0)} / $${fmt(p.bid_depth_5c_usd, 0)} <span class="muted" style="font-size:12px">(Spr ${spreadCents})</span></div>
                 </div>
               </div>
               <div><strong>Analisa Veto Gemini:</strong> ${p.reasoning_id || ""}</div>
@@ -379,7 +384,7 @@
         if (rejected.length) {
           rejEl.innerHTML = `
             <div class="rej-box">
-              <strong class="err">Firewall 99% Memblokir ${rejected.length} Kandidat Berisiko:</strong>
+              <strong class="err">8-Gate Firewall Memblokir ${rejected.length} Kandidat Berisiko:</strong>
               <ul style="margin:6px 0 0;padding-left:18px">
                 ${rejected.map((r) => `<li><strong>[${r.action || "-"}] ${r.event_title || "-"} '${r.bracket || "-"}'</strong> — ${r.reject_reason}</li>`).join("")}
               </ul>
@@ -390,17 +395,17 @@
         }
       }
 
-      // Render Deterministic Lock-In Detector (menggunakan angka SAFE orderbook!)
+      // Render Deterministic Lock-In Detector (menggunakan alokasi % modal & likuiditas 2 arah!)
       const detEl = document.getElementById("detector-list");
       const bets = d.high_prob_bets || [];
       if (!bets.length) {
-        detEl.innerHTML = `<p class="muted">Belum ada lock-in fisika/matematis &ge;98,5% dengan EV positif di detik ini. Sistem menahan rekomendasi demi keamanan modal.</p>`;
+        detEl.innerHTML = `<p class="muted">Belum ada lock-in fisika/matematis &ge;98,5% dengan likuiditas 2 arah sehat &amp; EV positif di detik ini. Sistem menahan rekomendasi demi keamanan modal.</p>`;
       } else {
         detEl.innerHTML = bets.slice(0, 8).map((b) => `
           <div style="padding:10px 0;border-bottom:1px solid var(--border)">
             <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px">
               <strong>[${b.side} · ${b.lock_type}] ${b.event_title} — '${b.bracket}' (${b.icao})</strong>
-              <span class="mono ok">Est. ${fmt(b.est_win_prob_pct, 1)}% (EV +$${fmt(b.ev_usd, 2)}) · Beli Aman $${fmt(b.sim_100.safe_buy_usd, 2)} &le; $${fmt(b.sim_100.safe_limit_price, 3)} &rarr; +$${fmt(b.sim_100.safe_net_profit_usd, 2)}</span>
+              <span class="mono ok">Est. ${fmt(b.est_win_prob_pct, 1)}% (EV +$${fmt(b.ev_usd, 2)}) · Alokasi ${fmt(b.alloc_pct_actual, 1)}% ($${fmt(b.sim_100.safe_buy_usd, 2)} &le; $${fmt(b.sim_100.safe_limit_price, 3)}, Spr ${fmt((b.bid_ask_spread || 0) * 100, 1)}¢) &rarr; +$${fmt(b.sim_100.safe_net_profit_usd, 2)}</span>
             </div>
             <div class="muted" style="margin-top:4px">${b.reason} <a href="${b.url}" target="_blank" style="color:var(--primary)">Buka &rarr;</a></div>
           </div>
