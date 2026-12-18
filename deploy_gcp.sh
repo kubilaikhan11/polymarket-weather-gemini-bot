@@ -1,31 +1,35 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Script 1-perintah untuk deploy Polymarket Weather + Gemini Analyzer ke Google Cloud Run
+# Deploy Polymarket Weather 24h + Gemini 4 Carbon Strict 99% WebApp ke Google Cloud Run
+# Menggunakan Cloud Secret Manager (tanpa API key plaintext di --set-env-vars)
+#
 # Prasyarat:
-#   1. Sudah login gcloud (`gcloud auth login` & `gcloud config set project PROJECT_ID`)
-#   2. Sudah set environment variable `GEMINI_API_KEY` sebelum menjalankan script ini:
-#      export GEMINI_API_KEY="AIza..."
-#      ./deploy_gcp.sh
+#   1. PROJECT_ID sudah dipilih di gcloud (`gcloud config set project PROJECT_ID`)
+#   2. Secret `gemini-api-key` sudah dibuat di Secret Manager dan Service Account Cloud Run
+#      sudah diberi role `roles/secretmanager.secretAccessor`.
 
+PROJECT_ID="${PROJECT_ID:-$(gcloud config get project --quiet)}"
 SERVICE_NAME="${SERVICE_NAME:-polymarket-weather-gemini}"
-REGION="${REGION:-asia-southeast2}" # Jakarta (atau ubah ke asia-southeast1 untuk Singapura)
+REGION="${REGION:-asia-southeast2}"
+SECRET_NAME="${SECRET_NAME:-gemini-api-key}"
+AUTH_SECRET_NAME="${AUTH_SECRET_NAME:-weather-app-auth}"
 
-if [[ -z "${GEMINI_API_KEY:-}" ]]; then
-  echo "ERROR: Set GEMINI_API_KEY dulu sebelum deploy:"
-  echo '  export GEMINI_API_KEY="kunci_gemini_anda"'
-  echo "  ./deploy_gcp.sh"
+if [[ -z "${PROJECT_ID}" ]]; then
+  echo "ERROR: Set PROJECT_ID terlebih dahulu (export PROJECT_ID=...)"
   exit 1
 fi
 
-echo "Deploying ${SERVICE_NAME} ke Google Cloud Run (${REGION})..."
-gcloud run deploy "${SERVICE_NAME}" \
+echo "Deploying ${SERVICE_NAME} ke Google Cloud Run (project=${PROJECT_ID}, region=${REGION})..."
+CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud run deploy "${SERVICE_NAME}" \
+  --project="${PROJECT_ID}" \
   --source . \
-  --region "${REGION}" \
+  --region="${REGION}" \
   --allow-unauthenticated \
-  --memory 512Mi \
-  --cpu 1 \
-  --timeout 120 \
-  --set-env-vars "GEMINI_API_KEY=${GEMINI_API_KEY},GEMINI_MODEL=gemini-3-flash-preview,CACHE_TTL_SEC=60"
-
-echo "Deploy selesai! Buka URL Cloud Run yang muncul di atas."
+  --memory=512Mi \
+  --cpu=1 \
+  --timeout=120 \
+  --set-secrets="GEMINI_API_KEY=${SECRET_NAME}:latest,APP_AUTH_SECRET_JSON=${AUTH_SECRET_NAME}:latest" \
+  --set-env-vars="GEMINI_MODEL=gemini-4-carbon,CACHE_TTL_SEC=60" \
+  --labels="managed-by=antigravity" \
+  --quiet

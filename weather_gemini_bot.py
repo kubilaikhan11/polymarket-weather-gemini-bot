@@ -137,33 +137,34 @@ def extract_icao_and_date(ev: Dict[str, Any]) -> Tuple[Optional[str], Optional[s
     return icao, target_date, kind, unit
 
 
-def parse_metar_temp_c(raw_ob: str, json_temp: Any) -> Optional[float]:
+def parse_metar_temp_c(raw_ob: str, json_temp: Any) -> Tuple[Optional[float], bool]:
     """
     Ikuti aturan resmi Polymarket:
     1) Abaikan jika diawali 'SPECI'
-    2) Cek remark grup T diikuti 8 digit (T01390133 -> +13.9C, T10171022 -> -1.7C)
-    3) Jika tidak ada T-group, pakai grup body TT/DD (atau json_temp)
+    2) Cek remark grup T diikuti 8 digit (T01390133 -> +13.9C, T10171022 -> -1.7C) -> presisi 0.1°C
+    3) Jika tidak ada T-group, pakai grup body TT/DD (atau json_temp) -> presisi integer ±0.5°C
+    Mengembalikan (temp_c, has_t_group).
     """
     raw = (raw_ob or "").strip()
     if raw.startswith("SPECI"):
-        return None
+        return None, False
 
     m_t = re.search(r"\bT([01])(\d{3})\d{4}\b", raw)
     if m_t:
         sign = -1.0 if m_t.group(1) == "1" else 1.0
-        return sign * (int(m_t.group(2)) / 10.0)
+        return sign * (int(m_t.group(2)) / 10.0), True
 
     m_body = re.search(r"\s(M?\d{2})/(M?\d{2})\s", " " + raw + " ")
     if m_body:
         t_str = m_body.group(1)
-        return float(-int(t_str[1:]) if t_str.startswith("M") else int(t_str))
+        return float(-int(t_str[1:]) if t_str.startswith("M") else int(t_str)), False
 
     if json_temp is not None:
         try:
-            return float(json_temp)
+            return float(json_temp), False
         except (TypeError, ValueError):
             pass
-    return None
+    return None, False
 
 
 def parse_bracket(label: str) -> Tuple[Optional[float], Optional[float]]:
@@ -196,6 +197,16 @@ def parse_bracket(label: str) -> Tuple[Optional[float], Optional[float]]:
 
 def c_to_unit(temp_c: float, unit: str) -> float:
     return (temp_c * 9.0 / 5.0 + 32.0) if unit == "F" else temp_c
+
+
+def delta_to_c(delta: float, unit: str) -> float:
+    """Normalisasi selisih suhu ke °C agar batas margin °F dan °C setara secara fisika."""
+    return (delta * 5.0 / 9.0) if unit == "F" else delta
+
+
+def c_to_delta(delta_c: float, unit: str) -> float:
+    """Konversi selisih suhu °C ke satuan market (°F atau °C)."""
+    return (delta_c * 9.0 / 5.0) if unit == "F" else delta_c
 
 
 def calc_taker_fee(price: float, market: Dict[str, Any]) -> float:
@@ -250,6 +261,7 @@ def simulate_buy_100(
             "safe_fee_usd": 0.0,
             "safe_net_profit_usd": 0.0,
             "safe_roi_pct": 0.0,
+            "safe_breakeven_prob_pct": 100.0,
             "top3_levels": [],
         }
 
@@ -307,6 +319,7 @@ def simulate_buy_100(
     safe_spent = safe_cost + safe_fee
     safe_profit = safe_shares - safe_spent
     safe_vwap = (safe_cost / safe_shares) if safe_shares > 0 else best_p
+    safe_breakeven_pct = ((safe_spent / safe_shares) * 100.0) if safe_shares > 0 else 100.0
 
     return {
         "fillable_100": spent >= budget * 0.98,
@@ -329,8 +342,19 @@ def simulate_buy_100(
         "safe_fee_usd": round(safe_fee, 2),
         "safe_net_profit_usd": round(safe_profit, 2),
         "safe_roi_pct": round((safe_profit / safe_spent) * 100.0, 2) if safe_spent > 0 else 0.0,
+        "safe_breakeven_prob_pct": round(safe_breakeven_pct, 2),
         "top3_levels": top3,
     }
+
+
+def calc_expected_value(win_prob_pct: float, safe_spent: float, safe_profit: float) -> Tuple[float, float]:
+    """Hitung Expected Value (USD dan %) untuk order aman."""
+    if safe_spent <= 0:
+        return 0.0, 0.0
+    p = max(0.0, min(1.0, win_prob_pct / 100.0))
+    ev_usd = p * safe_profit - (1.0 - p) * safe_spent
+    ev_pct = (ev_usd / safe_spent) * 100.0
+    return round(ev_usd, 2), round(ev_pct, 2)
 
 
 def fetch_weather_events_24h(max_events: int = 35) -> List[Dict[str, Any]]:
@@ -368,11 +392,12 @@ def fetch_weather_events_24h(max_events: int = 35) -> List[Dict[str, Any]]:
             "target_date": target_date,
             "kind": kind,
             "unit": unit,
+            "hrs_end": hrs_end,
             "volume_24h": float(e.get("volume24hr") or 0.0),
         })
 
-    # Urutkan volume tertinggi dulu agar tidak kena rate-limit berlebihan
-    filtered.sort(key=lambda x: x["volume_24h"], reverse=True)
+    # Prioritaskan event yang segera cair (hari ini / <= 12 jam) dulu agar peluang lock-in 99% tidak terpotong oleh event besok
+    filtered.sort(key=lambda x: (0 if x["hrs_end"] <= 12.0 else 1, x["hrs_end"], -x["volume_24h"]))
     return filtered[:max_events]
 
 
@@ -396,28 +421,33 @@ def fetch_metar_batch(icaos: List[str]) -> Dict[str, List[Dict[str, Any]]]:
 
 
 def fetch_open_meteo_batch(coords: Dict[str, Tuple[float, float]]) -> Dict[str, Dict[str, Any]]:
-    """Ambil prakiraan per jam (°C, awan, angin, kelembapan) + jam sunset lokal untuk banyak bandara sekaligus."""
+    """
+    Ambil prakiraan multi-model ensemble (best_match + ECMWF IFS 0.25 + NOAA GFS)
+    per jam (°C, awan, angin, kelembapan) + jam sunset lokal untuk mendeteksi
+    ketidakpastian atmosfer (model disagreement).
+    """
     keys = list(coords.keys())
     out: Dict[str, Dict[str, Any]] = {}
-    for i in range(0, len(keys), 20):
-        ch = keys[i : i + 20]
+    for i in range(0, len(keys), 12):
+        ch = keys[i : i + 12]
         lats = ",".join(f"{coords[k][0]:.4f}" for k in ch)
         lons = ",".join(f"{coords[k][1]:.4f}" for k in ch)
         url = (
             f"{OPEN_METEO_API}?latitude={lats}&longitude={lons}"
             f"&hourly=temperature_2m,cloud_cover,wind_speed_10m,relative_humidity_2m"
             f"&daily=sunset,temperature_2m_max,temperature_2m_min"
+            f"&models=best_match,ecmwf_ifs025,gfs_seamless"
             f"&temperature_unit=celsius&forecast_days=3&past_days=1&timezone=auto"
         )
         try:
-            res = http_json(url, timeout=12)
+            res = http_json(url, timeout=15)
             if isinstance(res, list):
                 for k, item in zip(ch, res):
                     out[k] = item
             elif isinstance(res, dict) and len(ch) == 1:
                 out[ch[0]] = res
         except Exception as exc:
-            print(f"[warn] Gagal batch Open-Meteo: {exc}", file=sys.stderr)
+            print(f"[warn] Gagal batch Open-Meteo ensemble: {exc}", file=sys.stderr)
     return out
 
 
@@ -497,9 +527,9 @@ def collect_weather_intelligence(max_events: int = 40, budget_usd: float = 100.0
         if hours_remaining < -1.0 or hours_remaining > 30.0:
             continue
 
-        # Parse METAR resmi yang jatuh tepat pada target_date lokal
-        day_temps: List[Tuple[str, float, str]] = []
-        recent_temps: List[Tuple[dt.datetime, float]] = []
+        # Parse METAR resmi yang jatuh tepat pada target_date lokal + cek T-group & umur METAR
+        day_temps: List[Tuple[str, float, str, bool]] = []
+        recent_temps: List[Tuple[dt.datetime, float, bool]] = []
         for ob in obs_raw:
             rt = ob.get("reportTime")
             if not rt:
@@ -508,69 +538,134 @@ def collect_weather_intelligence(max_events: int = 40, budget_usd: float = 100.0
                 ob_utc = dt.datetime.fromisoformat(rt.replace("Z", "+00:00"))
             except ValueError:
                 continue
-            temp_c = parse_metar_temp_c(ob.get("rawOb") or "", ob.get("temp"))
+            temp_c, has_t = parse_metar_temp_c(ob.get("rawOb") or "", ob.get("temp"))
             if temp_c is None:
                 continue
             temp_u = c_to_unit(temp_c, unit)
             ob_local = ob_utc.astimezone(local_tz)
-            recent_temps.append((ob_local, temp_u))
+            recent_temps.append((ob_local, temp_u, has_t))
             if ob_local.strftime("%Y-%m-%d") == target_date:
-                day_temps.append((ob_local.strftime("%H:%M"), temp_u, ob.get("rawOb") or ""))
+                day_temps.append((ob_local.strftime("%H:%M"), temp_u, ob.get("rawOb") or "", has_t))
 
         recent_temps.sort(key=lambda z: z[0], reverse=True)
+        latest_dt = recent_temps[0][0] if recent_temps else None
         latest_temp = recent_temps[0][1] if recent_temps else None
-        latest_local_time = recent_temps[0][0].strftime("%H:%M") if recent_temps else None
+        latest_local_time = latest_dt.strftime("%H:%M") if latest_dt else None
+        metar_age_min = round((local_now - latest_dt).total_seconds() / 60.0, 1) if latest_dt else None
+        metar_stale = (metar_age_min is None or metar_age_min > 90.0)
+        has_t_group_any = any(ht for _, _, _, ht in day_temps) if day_temps else (recent_temps[0][2] if recent_temps else False)
 
-        # Tren suhu 3 jam terakhir
+        # Tren suhu 3 jam terakhir BERBASIS TIMESTAMP RIIL (bukan indeks array tetap!)
         trend_3h = None
-        if len(recent_temps) >= 4:
-            trend_3h = round(recent_temps[0][1] - recent_temps[min(5, len(recent_temps) - 1)][1], 1)
+        if latest_dt is not None and len(recent_temps) >= 2:
+            target_prev_dt = latest_dt - dt.timedelta(hours=3)
+            best_prev = None
+            best_diff_sec = 1e12
+            for ob_t, ob_v, _ in recent_temps[1:]:
+                elapsed_h = (latest_dt - ob_t).total_seconds() / 3600.0
+                if 1.5 <= elapsed_h <= 4.5:
+                    diff_s = abs((ob_t - target_prev_dt).total_seconds())
+                    if diff_s < best_diff_sec:
+                        best_diff_sec = diff_s
+                        best_prev = ob_v
+            if best_prev is not None:
+                trend_3h = round(latest_temp - best_prev, 1)
 
-        obs_max = max((t for _, t, _ in day_temps), default=None)
-        obs_min = min((t for _, t, _ in day_temps), default=None)
+        obs_max_item = max(day_temps, key=lambda z: z[1]) if day_temps else None
+        obs_min_item = min(day_temps, key=lambda z: z[1]) if day_temps else None
+        obs_max = obs_max_item[1] if obs_max_item else None
+        obs_min = obs_min_item[1] if obs_min_item else None
+        obs_max_has_t = obs_max_item[3] if obs_max_item else False
+        obs_min_has_t = obs_min_item[3] if obs_min_item else False
         obs_max_rounded = polymarket_round_half_up(obs_max) if obs_max is not None else None
         obs_min_rounded = polymarket_round_half_up(obs_min) if obs_min is not None else None
 
-        # Parse prakiraan per jam Open-Meteo (suhu, awan, angin, kelembapan) + jam sunset lokal
+        # Parse prakiraan multi-model Open-Meteo (best_match + ECMWF IFS 0.25 + NOAA GFS) + sunset lokal
         hourly = meteo.get("hourly") or {}
         h_times = hourly.get("time") or []
-        h_temps = hourly.get("temperature_2m") or []
-        h_clouds = hourly.get("cloud_cover") or []
-        h_winds = hourly.get("wind_speed_10m") or []
-        h_hum = hourly.get("relative_humidity_2m") or []
+        model_suffixes = ["best_match", "ecmwf_ifs025", "gfs_seamless"]
+        temp_series_by_model: Dict[str, List[Any]] = {}
+        for suf in model_suffixes:
+            key = f"temperature_2m_{suf}"
+            if key in hourly:
+                temp_series_by_model[suf] = hourly.get(key) or []
+        if not temp_series_by_model and "temperature_2m" in hourly:
+            temp_series_by_model["best_match"] = hourly.get("temperature_2m") or []
+
+        h_clouds = hourly.get("cloud_cover_best_match") or hourly.get("cloud_cover") or []
+        h_winds = hourly.get("wind_speed_10m_best_match") or hourly.get("wind_speed_10m") or []
+        h_hum = hourly.get("relative_humidity_2m_best_match") or hourly.get("relative_humidity_2m") or []
 
         daily = meteo.get("daily") or {}
         d_times = daily.get("time") or []
-        d_sunsets = daily.get("sunset") or []
+        d_sunsets = daily.get("sunset_best_match") or daily.get("sunset") or []
         sunset_local = None
+        is_after_sunset = False
+        hours_since_sunset = None
         for dt_s, ss in zip(d_times, d_sunsets):
             if dt_s == target_date and ss:
                 sunset_local = ss[-5:]
+                try:
+                    ss_dt = dt.datetime.fromisoformat(ss).replace(tzinfo=local_tz)
+                    hours_since_sunset = round((local_now - ss_dt).total_seconds() / 3600.0, 2)
+                    is_after_sunset = (target_date == local_today_str and hours_since_sunset >= 0.5)
+                except ValueError:
+                    pass
                 break
 
-        rem_fc_temps = []
-        full_day_fc_temps = []
+        rem_max_by_model: Dict[str, float] = {}
+        rem_min_by_model: Dict[str, float] = {}
+        full_max_by_model: Dict[str, float] = {}
+        full_min_by_model: Dict[str, float] = {}
         cloud_now, wind_now, hum_now = None, None, None
-        for idx_h, (ts_str, tv) in enumerate(zip(h_times, h_temps)):
-            if tv is None or not ts_str.startswith(target_date):
-                continue
-            val_u = c_to_unit(float(tv), unit)
-            full_day_fc_temps.append(val_u)
-            try:
-                hr_dt = dt.datetime.fromisoformat(ts_str).replace(tzinfo=local_tz)
-                if hr_dt >= local_now - dt.timedelta(minutes=30):
-                    rem_fc_temps.append(val_u)
-                    if cloud_now is None:
-                        cloud_now = h_clouds[idx_h] if idx_h < len(h_clouds) else None
-                        wind_now = h_winds[idx_h] if idx_h < len(h_winds) else None
-                        hum_now = h_hum[idx_h] if idx_h < len(h_hum) else None
-            except ValueError:
-                pass
 
-        fc_rem_max = max(rem_fc_temps) if rem_fc_temps else None
-        fc_rem_min = min(rem_fc_temps) if rem_fc_temps else None
-        fc_full_max = max(full_day_fc_temps) if full_day_fc_temps else None
-        fc_full_min = min(full_day_fc_temps) if full_day_fc_temps else None
+        for m_suf, series in temp_series_by_model.items():
+            rem_vals: List[float] = []
+            full_vals: List[float] = []
+            for idx_h, (ts_str, tv) in enumerate(zip(h_times, series)):
+                if tv is None or not ts_str.startswith(target_date):
+                    continue
+                val_u = c_to_unit(float(tv), unit)
+                full_vals.append(val_u)
+                try:
+                    hr_dt = dt.datetime.fromisoformat(ts_str).replace(tzinfo=local_tz)
+                    if hr_dt >= local_now - dt.timedelta(minutes=30):
+                        rem_vals.append(val_u)
+                        if m_suf == "best_match" and cloud_now is None:
+                            cloud_now = h_clouds[idx_h] if idx_h < len(h_clouds) else None
+                            wind_now = h_winds[idx_h] if idx_h < len(h_winds) else None
+                            hum_now = h_hum[idx_h] if idx_h < len(h_hum) else None
+                except ValueError:
+                    pass
+            if rem_vals:
+                rem_max_by_model[m_suf] = round(max(rem_vals), 1)
+                rem_min_by_model[m_suf] = round(min(rem_vals), 1)
+            if full_vals:
+                full_max_by_model[m_suf] = round(max(full_vals), 1)
+                full_min_by_model[m_suf] = round(min(full_vals), 1)
+
+        fc_rem_max = rem_max_by_model.get("best_match") if "best_match" in rem_max_by_model else (
+            max(rem_max_by_model.values()) if rem_max_by_model else None
+        )
+        fc_rem_min = rem_min_by_model.get("best_match") if "best_match" in rem_min_by_model else (
+            min(rem_min_by_model.values()) if rem_min_by_model else None
+        )
+        fc_full_max = full_max_by_model.get("best_match") if "best_match" in full_max_by_model else (
+            max(full_max_by_model.values()) if full_max_by_model else None
+        )
+        fc_full_min = full_min_by_model.get("best_match") if "best_match" in full_min_by_model else (
+            min(full_min_by_model.values()) if full_min_by_model else None
+        )
+
+        # Worst-case ensemble bounds lintas ECMWF + GFS + best_match
+        fc_rem_max_worst = max(rem_max_by_model.values()) if rem_max_by_model else fc_rem_max
+        fc_rem_min_worst = min(rem_min_by_model.values()) if rem_min_by_model else fc_rem_min
+        if kind == "highest" and len(rem_max_by_model) >= 2:
+            model_spread_c = round(delta_to_c(max(rem_max_by_model.values()) - min(rem_max_by_model.values()), unit), 2)
+        elif kind == "lowest" and len(rem_min_by_model) >= 2:
+            model_spread_c = round(delta_to_c(max(rem_min_by_model.values()) - min(rem_min_by_model.values()), unit), 2)
+        else:
+            model_spread_c = 0.0
 
         # Proyeksi final untuk hari target
         if kind == "highest":
@@ -613,6 +708,7 @@ def collect_weather_intelligence(max_events: int = 40, budget_usd: float = 100.0
                 "yes_safe_vwap": sim_yes["safe_vwap"],
                 "yes_safe_shares": sim_yes["safe_shares"],
                 "yes_safe_profit": sim_yes["safe_net_profit_usd"],
+                "yes_safe_breakeven_pct": sim_yes["safe_breakeven_prob_pct"],
                 "yes_full_safe": sim_yes["full_budget_safe"],
                 "yes_top3": sim_yes["top3_levels"],
                 "no_ask": sim_no["best_ask"],
@@ -622,104 +718,31 @@ def collect_weather_intelligence(max_events: int = 40, budget_usd: float = 100.0
                 "no_safe_vwap": sim_no["safe_vwap"],
                 "no_safe_shares": sim_no["safe_shares"],
                 "no_safe_profit": sim_no["safe_net_profit_usd"],
+                "no_safe_breakeven_pct": sim_no["safe_breakeven_prob_pct"],
                 "no_full_safe": sim_no["full_budget_safe"],
                 "no_top3": sim_no["top3_levels"],
             })
 
-            # --- DETERMINISTIC METEOROLOGICAL LOCK-IN DETECTOR ---
-            # Kasus A: SUDAH PASTI KALAH SECARA FISIKA (100% NO!)
-            # Untuk 'highest': jika obs_max_rounded SUDAH > hi, maka bracket ini TIDAK MUNGKIN MENANG (NO = 99.9%!)
-            if kind == "highest" and obs_max_rounded is not None and obs_max_rounded > hi:
-                if 0.05 <= sim_no["best_ask"] <= 0.985 and sim_no["net_profit_if_win_usd"] >= 0.50:
-                    high_prob_bets.append({
-                        "event_title": ev.get("title"),
-                        "slug": ev.get("slug"),
-                        "url": f"https://polymarket.com/event/{ev.get('slug')}",
-                        "icao": icao,
-                        "station_tz": meteo.get("timezone"),
-                        "target_date": target_date,
-                        "local_now": local_now.strftime("%Y-%m-%d %H:%M"),
-                        "hours_remaining": round(hours_remaining, 1),
-                        "kind": kind,
-                        "unit": unit,
-                        "bracket": label,
-                        "side": "BUY NO",
-                        "lock_type": "MATHEMATICAL_LOCK_NO",
-                        "est_win_prob_pct": 99.5,
-                        "market_price": sim_no["best_ask"],
-                        "edge_pct": round(99.5 - sim_no["best_ask"] * 100.0, 2),
-                        "sim_100": sim_no,
-                        "metar_obs_max": round(obs_max, 1),
-                        "metar_obs_max_rounded": obs_max_rounded,
-                        "latest_temp": round(latest_temp, 1) if latest_temp is not None else None,
-                        "fc_rem_max": round(fc_rem_max, 1) if fc_rem_max is not None else None,
-                        "trend_3h": trend_3h,
-                        "reason": (
-                            f"METAR resmi {icao} hari ini SUDAH mencatat suhu maks {obs_max:.1f}°{unit} "
-                            f"(dibulatkan {obs_max_rounded}°{unit}), yang sudah MELAMPAUI batas atas bracket '{label}'. "
-                            f"Secara matematis bracket ini mustahil menang → BUY NO hampir 100% pasti menang!"
-                        ),
-                    })
-
-            # Kasus B: LATE-DAY LOCK-IN YES (Hari ini tinggal <= 5 jam, suhu sudah turun & prakiraan sisa jam di bawah obs_max!)
-            if (
-                kind == "highest"
-                and target_date == local_today_str
-                and obs_max_rounded is not None
-                and lo <= obs_max_rounded <= hi
-                and -0.5 <= hours_remaining <= 6.5
-                and latest_temp is not None
-                and fc_rem_max is not None
-            ):
-                margin_below_peak = obs_max - max(latest_temp, fc_rem_max)
-                # Jika suhu sekarang & prakiraan sisa jam lebih rendah dari puncak hari ini (malam hari dingin)
-                if margin_below_peak >= 0.8 and 0.10 <= sim_yes["best_ask"] <= 0.975 and sim_yes["net_profit_if_win_usd"] >= 1.0:
-                    # Estimasi probabilitas berdasarkan seberapa jauh suhu turun & sisa jam
-                    prob = 98.5 if (margin_below_peak >= 2.0 and hours_remaining <= 3.5) else (
-                        96.0 if (margin_below_peak >= 1.2 and hours_remaining <= 5.0) else 92.5
-                    )
-                    high_prob_bets.append({
-                        "event_title": ev.get("title"),
-                        "slug": ev.get("slug"),
-                        "url": f"https://polymarket.com/event/{ev.get('slug')}",
-                        "icao": icao,
-                        "station_tz": meteo.get("timezone"),
-                        "target_date": target_date,
-                        "local_now": local_now.strftime("%Y-%m-%d %H:%M"),
-                        "hours_remaining": round(hours_remaining, 1),
-                        "kind": kind,
-                        "unit": unit,
-                        "bracket": label,
-                        "side": "BUY YES",
-                        "lock_type": "LATE_DAY_LOCK_YES",
-                        "est_win_prob_pct": prob,
-                        "market_price": sim_yes["best_ask"],
-                        "edge_pct": round(prob - sim_yes["best_ask"] * 100.0, 2),
-                        "sim_100": sim_yes,
-                        "metar_obs_max": round(obs_max, 1),
-                        "metar_obs_max_rounded": obs_max_rounded,
-                        "latest_temp": round(latest_temp, 1),
-                        "fc_rem_max": round(fc_rem_max, 1),
-                        "trend_3h": trend_3h,
-                        "reason": (
-                            f"Sudah pukul {local_now.strftime('%H:%M')} lokal (sisa {hours_remaining:.1f} jam). "
-                            f"Puncak METAR {icao} hari ini {obs_max:.1f}°{unit} (bulat {obs_max_rounded}°{unit}), "
-                            f"suhu terbaru sudah turun ke {latest_temp:.1f}°{unit} & prakiraan sisa jam maks {fc_rem_max:.1f}°{unit} "
-                            f"(selisih {margin_below_peak:.1f}°{unit} di bawah puncak). Kemungkinan besar puncak hari ini sudah terkunci di '{label}'!"
-                        ),
-                    })
-
-            # Kasus C: BRACKET JAUH DI ATAS PRAKIRAAN (High-Prob NO pada malam hari / hari ini)
-            if (
-                kind == "highest"
-                and obs_max_rounded is not None
-                and lo >= max(obs_max_rounded, polymarket_round_half_up(fc_rem_max or obs_max)) + 2
-                and -0.5 <= hours_remaining <= 10.0
-                and 0.40 <= sim_no["best_ask"] <= 0.975
-                and sim_no["net_profit_if_win_usd"] >= 1.5
-            ):
-                gap = lo - max(obs_max, fc_rem_max or obs_max)
-                prob = 99.0 if gap >= 3.0 else 96.5
+            def _maybe_append_bet(
+                side: str,
+                lock_type: str,
+                prob: float,
+                sim: Dict[str, Any],
+                reason_txt: str,
+                obs_ref: Optional[float],
+                obs_ref_rounded: Optional[int],
+                fc_ref: Optional[float],
+            ) -> None:
+                # WAJIB pakai simulasi SAFE (slippage-guarded), bukan full walk!
+                if sim["safe_buy_usd"] < 5.0 or sim["safe_net_profit_usd"] < 0.25:
+                    return
+                if not (0.05 <= sim["best_ask"] <= 0.985):
+                    return
+                ev_usd, ev_pct = calc_expected_value(prob, sim["safe_buy_usd"], sim["safe_net_profit_usd"])
+                edge_vs_be = round(prob - sim["safe_breakeven_prob_pct"], 2)
+                # Gate EV positif & edge >= 0.8% di atas breakeven + taker fee
+                if ev_usd <= 0.0 or edge_vs_be < 0.8:
+                    return
                 high_prob_bets.append({
                     "event_title": ev.get("title"),
                     "slug": ev.get("slug"),
@@ -728,58 +751,175 @@ def collect_weather_intelligence(max_events: int = 40, budget_usd: float = 100.0
                     "station_tz": meteo.get("timezone"),
                     "target_date": target_date,
                     "local_now": local_now.strftime("%Y-%m-%d %H:%M"),
+                    "sunset_local": sunset_local,
+                    "is_after_sunset": is_after_sunset,
                     "hours_remaining": round(hours_remaining, 1),
                     "kind": kind,
                     "unit": unit,
                     "bracket": label,
-                    "side": "BUY NO",
-                    "lock_type": "OUT_OF_RANGE_NO",
+                    "side": side,
+                    "lock_type": lock_type,
                     "est_win_prob_pct": prob,
-                    "market_price": sim_no["best_ask"],
-                    "edge_pct": round(prob - sim_no["best_ask"] * 100.0, 2),
-                    "sim_100": sim_no,
-                    "metar_obs_max": round(obs_max, 1),
-                    "metar_obs_max_rounded": obs_max_rounded,
+                    "market_price": sim["best_ask"],
+                    "breakeven_prob_pct": sim["safe_breakeven_prob_pct"],
+                    "edge_pct": edge_vs_be,
+                    "ev_usd": ev_usd,
+                    "ev_pct": ev_pct,
+                    "sim_100": sim,
+                    "metar_obs_max": round(obs_ref, 1) if obs_ref is not None else None,
+                    "metar_obs_max_rounded": obs_ref_rounded,
                     "latest_temp": round(latest_temp, 1) if latest_temp is not None else None,
-                    "fc_rem_max": round(fc_rem_max, 1) if fc_rem_max is not None else None,
+                    "fc_rem_max": round(fc_ref, 1) if fc_ref is not None else None,
+                    "model_spread_c": model_spread_c,
                     "trend_3h": trend_3h,
-                    "reason": (
-                        f"Bracket '{label}' berada {gap:.1f}°{unit} di atas puncak METAR ({obs_max:.1f}°{unit}) "
-                        f"dan prakiraan sisa jam ({fc_rem_max:.1f}°{unit}) dengan sisa waktu hanya {hours_remaining:.1f} jam."
-                    ),
+                    "reason": reason_txt,
                 })
 
-            # Kasus D: LOWEST temperature — sudah pasti kalah (obs_min_rounded < lo) -> BUY NO 99.5%
-            if kind == "lowest" and obs_min_rounded is not None and obs_min_rounded < lo:
-                if 0.05 <= sim_no["best_ask"] <= 0.985 and sim_no["net_profit_if_win_usd"] >= 0.50:
-                    high_prob_bets.append({
-                        "event_title": ev.get("title"),
-                        "slug": ev.get("slug"),
-                        "url": f"https://polymarket.com/event/{ev.get('slug')}",
-                        "icao": icao,
-                        "station_tz": meteo.get("timezone"),
-                        "target_date": target_date,
-                        "local_now": local_now.strftime("%Y-%m-%d %H:%M"),
-                        "hours_remaining": round(hours_remaining, 1),
-                        "kind": kind,
-                        "unit": unit,
-                        "bracket": label,
-                        "side": "BUY NO",
-                        "lock_type": "MATHEMATICAL_LOCK_NO",
-                        "est_win_prob_pct": 99.5,
-                        "market_price": sim_no["best_ask"],
-                        "edge_pct": round(99.5 - sim_no["best_ask"] * 100.0, 2),
-                        "sim_100": sim_no,
-                        "metar_obs_max": round(obs_min, 1),
-                        "metar_obs_max_rounded": obs_min_rounded,
-                        "latest_temp": round(latest_temp, 1) if latest_temp is not None else None,
-                        "fc_rem_max": round(fc_rem_min, 1) if fc_rem_min is not None else None,
-                        "trend_3h": trend_3h,
-                        "reason": (
-                            f"METAR resmi {icao} hari ini SUDAH menyentuh suhu minimum {obs_min:.1f}°{unit} "
-                            f"(bulat {obs_min_rounded}°{unit}), di bawah batas '{label}' → BUY NO hampir 100% pasti menang!"
+            # --- STRICT 99% DETERMINISTIC METEOROLOGICAL LOCK-IN DETECTOR ---
+            # Kasus A: MATHEMATICAL LOCK NO (HIGHEST) — obs_max_rounded sudah melampaui hi dengan guard pembulatan
+            if kind == "highest" and obs_max_rounded is not None and obs_max_rounded > hi:
+                # Guard presisi: jika Fahrenheit dari integer °C tanpa T-group, butuh buffer >= 2°F agar tidak kena error ±0.9°F
+                count_above = sum(1 for _, tv, _, _ in day_temps if polymarket_round_half_up(tv) > hi)
+                safe_round_margin = True
+                if unit == "F" and not obs_max_has_t:
+                    safe_round_margin = (obs_max_rounded >= hi + 2)
+                elif obs_max_has_t:
+                    # Jarak dari ambang half-up (hi + 0.5) minimal 0.15°C atau tercatat >= 2 kali
+                    safe_round_margin = (delta_to_c(obs_max - (hi + 0.5), unit) >= 0.15 or count_above >= 2)
+                if safe_round_margin:
+                    prob_a = 99.6 if (count_above >= 2 or obs_max_rounded >= hi + 2) else 99.2
+                    _maybe_append_bet(
+                        side="BUY NO",
+                        lock_type="MATHEMATICAL_LOCK_NO",
+                        prob=prob_a,
+                        sim=sim_no,
+                        reason_txt=(
+                            f"LOCK MATEMATIS: METAR resmi {icao} hari ini SUDAH mencatat maks {obs_max:.1f}°{unit} "
+                            f"(bulat {obs_max_rounded}°{unit}, {count_above}× obs > {hi:g}°{unit}) melampaui batas atas '{label}'. "
+                            f"Bracket mustahil menang secara fisika → BUY NO."
                         ),
-                    })
+                        obs_ref=obs_max,
+                        obs_ref_rounded=obs_max_rounded,
+                        fc_ref=fc_rem_max_worst,
+                    )
+
+            # Kasus B: POST-SUNSET LATE-DAY LOCK YES (HIGHEST) — WAJIB lewat sunset, METAR segar, turun >= 2.5°C, 3 model sepakat
+            if (
+                kind == "highest"
+                and target_date == local_today_str
+                and not metar_stale
+                and len(day_temps) >= 6
+                and obs_max_rounded is not None
+                and lo <= obs_max_rounded <= hi
+                and -0.5 <= hours_remaining <= 5.0
+                and (is_after_sunset or hours_remaining <= 2.5)
+                and latest_temp is not None
+                and fc_rem_max_worst is not None
+                and model_spread_c <= 2.0
+                and (trend_3h is None or trend_3h <= 0.0)
+                and sim_yes["best_ask"] >= 0.85  # Konsensus pasar juga mendukung (>= 85%)
+            ):
+                margin_below_peak_c = delta_to_c(obs_max - max(latest_temp, fc_rem_max_worst), unit)
+                # Cek apakah obs_max sangat mepet batas pembulatan atas (untuk exact/bounded bracket)
+                near_upper_flip = (hi < 999 and obs_max_has_t and delta_to_c((hi + 0.5) - obs_max, unit) < 0.15)
+                if margin_below_peak_c >= 2.5 and not near_upper_flip:
+                    prob_b = 99.1 if (margin_below_peak_c >= 3.2 and hours_remaining <= 3.0 and is_after_sunset) else 98.6
+                    _maybe_append_bet(
+                        side="BUY YES",
+                        lock_type="LATE_DAY_LOCK_YES",
+                        prob=prob_b,
+                        sim=sim_yes,
+                        reason_txt=(
+                            f"LOCK PASCA-SUNSET: Jam {local_now.strftime('%H:%M')} lokal (sunset {sunset_local or '-'}, sisa {hours_remaining:.1f}j). "
+                            f"Puncak METAR {obs_max:.1f}°{unit} (bulat {obs_max_rounded}°{unit}), suhu terbaru turun ke {latest_temp:.1f}°{unit}, "
+                            f"worst-case 3 model (ECMWF/GFS) sisa hari {fc_rem_max_worst:.1f}°{unit} (margin {margin_below_peak_c:.1f}°C di bawah puncak, spread model {model_spread_c:.1f}°C)."
+                        ),
+                        obs_ref=obs_max,
+                        obs_ref_rounded=obs_max_rounded,
+                        fc_ref=fc_rem_max_worst,
+                    )
+
+            # Kasus C: OUT-OF-RANGE NO (HIGHEST) — jauh di atas puncak METAR & worst-case 3 model (ECMWF+GFS)
+            if (
+                kind == "highest"
+                and target_date == local_today_str
+                and not metar_stale
+                and obs_max is not None
+                and fc_rem_max_worst is not None
+                and -0.5 <= hours_remaining <= 8.0
+                and model_spread_c <= 1.8
+                and sim_no["best_ask"] >= 0.85
+            ):
+                worst_ceiling = max(obs_max, fc_rem_max_worst)
+                gap_c = delta_to_c(lo - worst_ceiling, unit)
+                if (is_after_sunset and gap_c >= 3.0) or (not is_after_sunset and gap_c >= 4.5):
+                    prob_c = 99.3 if (is_after_sunset and gap_c >= 4.0) else 98.8
+                    _maybe_append_bet(
+                        side="BUY NO",
+                        lock_type="OUT_OF_RANGE_NO",
+                        prob=prob_c,
+                        sim=sim_no,
+                        reason_txt=(
+                            f"OUT-OF-RANGE NO: Bracket '{label}' berada {gap_c:.1f}°C di atas puncak METAR ({obs_max:.1f}°{unit}) "
+                            f"dan worst-case 3 model ECMWF/GFS ({fc_rem_max_worst:.1f}°{unit}, spread {model_spread_c:.1f}°C), sisa {hours_remaining:.1f} jam."
+                        ),
+                        obs_ref=obs_max,
+                        obs_ref_rounded=obs_max_rounded,
+                        fc_ref=fc_rem_max_worst,
+                    )
+
+            # Kasus D: MATHEMATICAL LOCK NO (LOWEST) — obs_min_rounded sudah < lo dengan guard pembulatan
+            if kind == "lowest" and obs_min_rounded is not None and obs_min_rounded < lo:
+                count_below = sum(1 for _, tv, _, _ in day_temps if polymarket_round_half_up(tv) < lo)
+                safe_round_margin = True
+                if unit == "F" and not obs_min_has_t:
+                    safe_round_margin = (obs_min_rounded <= lo - 2)
+                elif obs_min_has_t:
+                    safe_round_margin = (delta_to_c((lo - 0.5) - obs_min, unit) >= 0.15 or count_below >= 2)
+                if safe_round_margin:
+                    prob_d = 99.6 if (count_below >= 2 or obs_min_rounded <= lo - 2) else 99.2
+                    _maybe_append_bet(
+                        side="BUY NO",
+                        lock_type="MATHEMATICAL_LOCK_NO",
+                        prob=prob_d,
+                        sim=sim_no,
+                        reason_txt=(
+                            f"LOCK MATEMATIS LOWEST: METAR resmi {icao} hari ini SUDAH menyentuh minimum {obs_min:.1f}°{unit} "
+                            f"(bulat {obs_min_rounded}°{unit}, {count_below}× obs < {lo:g}°{unit}) di bawah '{label}' → BUY NO."
+                        ),
+                        obs_ref=obs_min,
+                        obs_ref_rounded=obs_min_rounded,
+                        fc_ref=fc_rem_min_worst,
+                    )
+
+            # Kasus E: OUT-OF-RANGE NO (LOWEST) — bracket jauh di bawah min METAR & worst-case coldest 3 model
+            if (
+                kind == "lowest"
+                and target_date == local_today_str
+                and not metar_stale
+                and obs_min is not None
+                and fc_rem_min_worst is not None
+                and -0.5 <= hours_remaining <= 8.0
+                and model_spread_c <= 1.8
+                and sim_no["best_ask"] >= 0.85
+            ):
+                worst_floor = min(obs_min, fc_rem_min_worst)
+                gap_c = delta_to_c(worst_floor - hi, unit)
+                if gap_c >= 3.5:
+                    prob_e = 99.2 if gap_c >= 4.5 else 98.7
+                    _maybe_append_bet(
+                        side="BUY NO",
+                        lock_type="OUT_OF_RANGE_NO",
+                        prob=prob_e,
+                        sim=sim_no,
+                        reason_txt=(
+                            f"OUT-OF-RANGE LOWEST NO: Bracket '{label}' berada {gap_c:.1f}°C di bawah min METAR ({obs_min:.1f}°{unit}) "
+                            f"dan worst-case 3 model ({fc_rem_min_worst:.1f}°{unit}, spread {model_spread_c:.1f}°C), sisa {hours_remaining:.1f} jam."
+                        ),
+                        obs_ref=obs_min,
+                        obs_ref_rounded=obs_min_rounded,
+                        fc_ref=fc_rem_min_worst,
+                    )
 
         enriched_events.append({
             "event_title": ev.get("title"),
@@ -788,17 +928,24 @@ def collect_weather_intelligence(max_events: int = 40, budget_usd: float = 100.0
             "icao": icao,
             "timezone": meteo.get("timezone"),
             "target_date": target_date,
+            "local_today": local_today_str,
             "local_now": local_now.strftime("%Y-%m-%d %H:%M"),
             "sunset_local": sunset_local,
+            "is_after_sunset": is_after_sunset,
+            "hours_since_sunset": hours_since_sunset,
             "hours_remaining": round(hours_remaining, 1),
             "kind": kind,
             "unit": unit,
             "volume_24h": round(x["volume_24h"], 0),
             "metar_count_today": len(day_temps),
-            "metar_last5": [f"{tm}={val:.1f}" for tm, val, _ in sorted(day_temps, reverse=True)[:5]],
+            "metar_age_min": metar_age_min,
+            "metar_stale": metar_stale,
+            "has_t_group": has_t_group_any,
+            "metar_last5": [f"{tm}={val:.1f}" for tm, val, _, _ in sorted(day_temps, reverse=True)[:5]],
             "metar_obs_max": round(obs_max, 1) if obs_max is not None else None,
             "metar_obs_min": round(obs_min, 1) if obs_min is not None else None,
             "metar_obs_max_rounded": obs_max_rounded,
+            "metar_obs_min_rounded": obs_min_rounded,
             "latest_temp": round(latest_temp, 1) if latest_temp is not None else None,
             "latest_local_time": latest_local_time,
             "trend_3h": trend_3h,
@@ -806,14 +953,20 @@ def collect_weather_intelligence(max_events: int = 40, budget_usd: float = 100.0
             "wind_kmh": wind_now,
             "humidity_pct": hum_now,
             "fc_rem_max": round(fc_rem_max, 1) if fc_rem_max is not None else None,
+            "fc_rem_min": round(fc_rem_min, 1) if fc_rem_min is not None else None,
+            "fc_rem_max_worst": round(fc_rem_max_worst, 1) if fc_rem_max_worst is not None else None,
+            "fc_rem_min_worst": round(fc_rem_min_worst, 1) if fc_rem_min_worst is not None else None,
+            "fc_rem_models": rem_max_by_model if kind == "highest" else rem_min_by_model,
+            "model_spread_c": model_spread_c,
             "fc_full_max": round(fc_full_max, 1) if fc_full_max is not None else None,
+            "fc_full_min": round(fc_full_min, 1) if fc_full_min is not None else None,
             "projected_rounded": projected_rounded,
             "brackets": [b for b in brackets_summary if b["yes_ask"] > 0.01 or b["no_ask"] < 0.99],
         })
 
-    # Urutkan kandidat terbaik berdasarkan edge positif, probabilitas tertinggi, dan profit bersih $100
+    # Urutkan kandidat terbaik berdasarkan EV positif, probabilitas tertinggi, dan profit aman
     high_prob_bets.sort(
-        key=lambda b: (b["edge_pct"] > 0, b["est_win_prob_pct"], b["edge_pct"], b["sim_100"]["net_profit_if_win_usd"]),
+        key=lambda b: (b["ev_usd"] > 0, b["est_win_prob_pct"], b["ev_usd"], b["sim_100"]["safe_net_profit_usd"]),
         reverse=True,
     )
 
@@ -828,10 +981,238 @@ def collect_weather_intelligence(max_events: int = 40, budget_usd: float = 100.0
     }
 
 
-def call_gemini_analyzer(dataset: Dict[str, Any], model: str = "gemini-flash-latest") -> Optional[Dict[str, Any]]:
+def validate_and_filter_gemini_picks(
+    parsed: Dict[str, Any],
+    dataset: Dict[str, Any],
+    min_win_prob_pct: float = 98.5,
+) -> Dict[str, Any]:
     """
-    Kirim seluruh data METAR resmi + Open-Meteo (suhu, sunset, awan, angin) + orderbook CLOB
-    ke Gemini API untuk menghasilkan saran pembelian detail dengan peluang menang mendekati 100%.
+    7-Gate Deterministic Safety Firewall setelah Gemini menjawab:
+    - Menolak halusinasi bracket/angka atau klaim overconfident LLM.
+    - Menimpa SEMUA metrik keuangan (VWAP, Limit Max, Safe Buy USD, Profit, EV) langsung dari orderbook CLOB nyata.
+    - Memblokir jebakan rugi: exact bracket BUY YES sebelum sunset, kontradiksi multi-model ECMWF/GFS,
+      kontradiksi pasar (< $0.85 tanpa lock matematis), METAR basi > 90 menit, dan EV <= 0.
+    """
+    ev_by_title = {(e.get("event_title") or "").strip().lower(): e for e in dataset.get("events", [])}
+    ev_by_url = {(e.get("url") or "").strip().lower(): e for e in dataset.get("events", [])}
+    ev_by_icao_kind: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for e in dataset.get("events", []):
+        key = ((e.get("icao") or "").upper(), e.get("kind") or "highest")
+        if key not in ev_by_icao_kind:
+            ev_by_icao_kind[key] = e
+
+    verified: List[Dict[str, Any]] = []
+    rejected: List[Dict[str, Any]] = []
+    seen_keys = set()
+
+    for raw_p in (parsed.get("top_picks") or []):
+        title_k = (raw_p.get("event_title") or "").strip().lower()
+        url_k = (raw_p.get("url") or "").strip().lower()
+        icao_k = (raw_p.get("icao") or "").strip().upper()
+        ev = ev_by_url.get(url_k) or ev_by_title.get(title_k)
+        if ev is None and icao_k:
+            guess_kind = "lowest" if "lowest" in title_k else "highest"
+            ev = ev_by_icao_kind.get((icao_k, guess_kind))
+        if ev is None:
+            rejected.append({
+                "event_title": raw_p.get("event_title"),
+                "bracket": raw_p.get("bracket"),
+                "action": raw_p.get("action"),
+                "reject_reason": "Event tidak ditemukan di data live CLOB (kemungkinan halusinasi).",
+            })
+            continue
+
+        action_raw = (raw_p.get("action") or "").upper()
+        if "YES" in action_raw:
+            side = "YES"
+            action_norm = "BUY YES"
+        elif "NO" in action_raw:
+            side = "NO"
+            action_norm = "BUY NO"
+        else:
+            rejected.append({
+                "event_title": ev.get("event_title"),
+                "bracket": raw_p.get("bracket"),
+                "action": raw_p.get("action"),
+                "reject_reason": "Aksi bukan BUY YES / BUY NO.",
+            })
+            continue
+
+        # Cocokkan bracket persis
+        b_label_req = (raw_p.get("bracket") or "").strip().lower()
+        bracket_obj = None
+        for b in ev.get("brackets", []):
+            if (b.get("label") or "").strip().lower() == b_label_req:
+                bracket_obj = b
+                break
+        if bracket_obj is None:
+            rejected.append({
+                "event_title": ev.get("event_title"),
+                "bracket": raw_p.get("bracket"),
+                "action": action_norm,
+                "reject_reason": "Bracket tidak ditemukan di orderbook CLOB aktif.",
+            })
+            continue
+
+        dedup_key = (ev.get("slug"), bracket_obj["label"], action_norm)
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+
+        pfx = "yes" if side == "YES" else "no"
+        best_ask = float(bracket_obj.get(f"{pfx}_ask") or 0.0)
+        safe_limit = float(bracket_obj.get(f"{pfx}_safe_limit") or 0.0)
+        safe_buy_usd = float(bracket_obj.get(f"{pfx}_safe_buy_usd") or 0.0)
+        safe_liq_usd = float(bracket_obj.get(f"{pfx}_safe_liq_usd") or 0.0)
+        safe_vwap = float(bracket_obj.get(f"{pfx}_safe_vwap") or 0.0)
+        safe_shares = float(bracket_obj.get(f"{pfx}_safe_shares") or 0.0)
+        safe_profit = float(bracket_obj.get(f"{pfx}_safe_profit") or 0.0)
+        safe_be_pct = float(bracket_obj.get(f"{pfx}_safe_breakeven_pct") or 100.0)
+        full_safe = bool(bracket_obj.get(f"{pfx}_full_safe"))
+
+        lo = float(bracket_obj["lo"])
+        hi = float(bracket_obj["hi"])
+        kind = ev.get("kind", "highest")
+        unit = ev.get("unit", "C")
+        obs_max = ev.get("metar_obs_max")
+        obs_min = ev.get("metar_obs_min")
+        obs_max_r = ev.get("metar_obs_max_rounded")
+        obs_min_r = ev.get("metar_obs_min_rounded")
+        fc_rem_max_w = ev.get("fc_rem_max_worst")
+        fc_rem_min_w = ev.get("fc_rem_min_worst")
+        spread_c = float(ev.get("model_spread_c") or 0.0)
+        hrs_rem = float(ev.get("hours_remaining") or 99.0)
+        after_sunset = bool(ev.get("is_after_sunset"))
+        metar_stale = bool(ev.get("metar_stale"))
+
+        try:
+            ai_prob = float(raw_p.get("win_probability_pct") or 0.0)
+        except (TypeError, ValueError):
+            ai_prob = 0.0
+
+        # Cek apakah ini 100% MATHEMATICAL LOCK dari METAR resmi
+        is_math_lock = (
+            (kind == "highest" and side == "NO" and obs_max_r is not None and obs_max_r > hi)
+            or (kind == "lowest" and side == "NO" and obs_min_r is not None and obs_min_r < lo)
+        )
+
+        reasons_fail: List[str] = []
+
+        # Gate 1: Ambang probabilitas ketat (>= 98.5%)
+        if ai_prob < min_win_prob_pct:
+            reasons_fail.append(f"Probabilitas {ai_prob:.1f}% < ambang ketat {min_win_prob_pct:.1f}%")
+
+        # Gate 2: Likuiditas aman & profit minimum (dari CLOB live, bukan klaim LLM)
+        if safe_buy_usd < 5.0 or safe_profit < 0.25 or best_ask <= 0.0 or best_ask > 0.985:
+            reasons_fail.append(f"Likuiditas aman (${safe_buy_usd:.2f}) atau profit (${safe_profit:.2f}) terlalu kecil / ask ${best_ask:.3f} > $0.985")
+
+        # Gate 3: Expected Value positif & margin edge vs breakeven + taker fee
+        ev_usd, ev_pct = calc_expected_value(ai_prob, safe_buy_usd, safe_profit)
+        if ev_usd <= 0.0 or (ai_prob - safe_be_pct) < 0.8:
+            reasons_fail.append(f"EV tidak positif (${ev_usd:+.2f}, prob {ai_prob:.1f}% vs breakeven+fee {safe_be_pct:.1f}%)")
+
+        # Gate 4: Data METAR harus segar (kecuali lock matematis yang sudah tercatat)
+        if not is_math_lock and metar_stale:
+            reasons_fail.append(f"Data METAR basi ({ev.get('metar_age_min')} menit > 90 menit)")
+
+        # Gate 5: Anti-overconfidence vs konsensus pasar
+        if not is_math_lock and best_ask < 0.85:
+            reasons_fail.append(f"Kontradiksi pasar: harga CLOB ${best_ask:.3f} (< 85%) tanpa bukti lock matematis METAR")
+
+        # Gate 6: Larangan exact/bounded bracket BUY YES sebelum sunset & suhu belum terkunci
+        if kind == "highest" and side == "YES" and hi < 999:
+            if not after_sunset and hrs_rem > 3.0:
+                reasons_fail.append(f"Belum lewat sunset (lokal {ev.get('local_now')}, sunset {ev.get('sunset_local')}) — exact bracket '{bracket_obj['label']}' masih bisa terlampaui")
+            if fc_rem_max_w is not None and fc_rem_max_w >= hi + 0.3:
+                reasons_fail.append(f"Prakiraan worst-case ECMWF/GFS ({fc_rem_max_w}°{unit}) berpotensi melampaui batas atas {hi:g}°{unit}")
+            if obs_max is not None and ev.get("latest_temp") is not None and fc_rem_max_w is not None:
+                drop_c = delta_to_c(obs_max - max(float(ev["latest_temp"]), float(fc_rem_max_w)), unit)
+                if drop_c < 2.0:
+                    reasons_fail.append(f"Suhu belum turun cukup jauh dari puncak (margin cuma {drop_c:.1f}°C < 2.0°C)")
+
+        # Gate 7: Multi-model ECMWF/GFS spread & margin jarak aman (untuk non-mathematical lock)
+        if not is_math_lock:
+            if spread_c > 2.2:
+                reasons_fail.append(f"Model ECMWF vs GFS berbeda tajam ({spread_c:.1f}°C > 2.2°C)")
+            if kind == "highest" and side == "NO" and fc_rem_max_w is not None:
+                # Jika belum melampaui hi, maka bracket harus aman jauh di atas worst-case (gap >= 2.5°C)
+                # ATAU proyeksi worst-case jelas jauh di atas hi (min_fc > hi + 2.5°C)
+                models_vals = list((ev.get("fc_rem_models") or {}).values())
+                fc_rem_min_of_max = min(models_vals) if models_vals else fc_rem_max_w
+                gap_above_c = delta_to_c(lo - max(obs_max or -999, fc_rem_max_w), unit)
+                gap_below_c = delta_to_c(fc_rem_min_of_max - hi, unit)
+                if gap_above_c < 2.5 and gap_below_c < 2.5:
+                    reasons_fail.append(
+                        f"Margin ke prakiraan multi-model terlalu sempit (jarak atas {gap_above_c:.1f}°C, bawah {gap_below_c:.1f}°C; butuh >= 2.5°C)"
+                    )
+            if kind == "lowest" and side == "NO" and fc_rem_min_w is not None:
+                models_vals = list((ev.get("fc_rem_models") or {}).values())
+                fc_rem_max_of_min = max(models_vals) if models_vals else fc_rem_min_w
+                gap_below_c = delta_to_c(min(obs_min if obs_min is not None else 999, fc_rem_min_w) - hi, unit)
+                gap_above_c = delta_to_c(lo - fc_rem_max_of_min, unit)
+                if gap_below_c < 2.5 and gap_above_c < 2.5:
+                    reasons_fail.append(
+                        f"Margin lowest ke prakiraan multi-model terlalu sempit (< 2.5°C)"
+                    )
+
+        if reasons_fail:
+            rejected.append({
+                "event_title": ev.get("event_title"),
+                "icao": ev.get("icao"),
+                "bracket": bracket_obj["label"],
+                "action": action_norm,
+                "ai_prob_pct": ai_prob,
+                "best_ask": best_ask,
+                "reject_reason": " · ".join(reasons_fail),
+            })
+            continue
+
+        # LOLOS SEMUA 7 GATE! Timpa semua angka finansial dari simulasi CLOB live
+        verified.append({
+            "rank": len(verified) + 1,
+            "event_title": ev.get("event_title"),
+            "url": ev.get("url"),
+            "icao": ev.get("icao"),
+            "hours_remaining": ev.get("hours_remaining"),
+            "bracket": bracket_obj["label"],
+            "action": action_norm,
+            "lock_verified": "MATHEMATICAL_LOCK" if is_math_lock else "MULTI_MODEL_POST_SUNSET_LOCK",
+            "win_probability_pct": round(ai_prob, 1),
+            "vwap_price": round(safe_vwap, 4),
+            "max_limit_price": round(safe_limit, 4),
+            "recommended_buy_usd": round(safe_buy_usd, 2),
+            "safe_liquidity_usd": round(safe_liq_usd, 2),
+            "shares_to_buy": round(safe_shares, 2),
+            "fillable_budget": full_safe,
+            "est_net_profit_usd": round(safe_profit, 2),
+            "breakeven_prob_pct": round(safe_be_pct, 2),
+            "ev_usd": ev_usd,
+            "ev_pct": ev_pct,
+            "model_spread_c": spread_c,
+            "risk_level": "Sangat Rendah" if (is_math_lock or ai_prob >= 99.0) else "Rendah",
+            "reasoning_id": raw_p.get("reasoning_id") or "",
+            "caution_id": raw_p.get("caution_id") or (
+                f"Pasang Limit Order maks ${safe_limit:.3f} (breakeven+fee {safe_be_pct:.1f}%, EV {ev_usd:+.2f} USD)."
+            ),
+        })
+
+    parsed["top_picks"] = verified
+    parsed["rejected_picks"] = rejected
+    parsed["guard_min_prob_pct"] = min_win_prob_pct
+    if not verified and rejected:
+        parsed["summary_id"] = (
+            f"Firewall Akurasi 99% aktif: {len(rejected)} kandidat awal ditolak otomatis karena belum memenuhi "
+            f"syarat ketat (margin multi-model ECMWF/GFS >= 2,5°C, pasca-sunset, konsensus pasar >= 85%, atau +EV). "
+            f"Saran saat ini: TAHAN MODAL (0 transaksi) sampai muncul lock-in valid."
+        )
+    return parsed
+
+
+def call_gemini_analyzer(dataset: Dict[str, Any], model: str = "gemini-4-carbon") -> Optional[Dict[str, Any]]:
+    """
+    Kirim seluruh data METAR resmi (dengan flag T-group & umur), multi-model Open-Meteo
+    (best_match + ECMWF + GFS + spread), sunset lokal, dan orderbook CLOB ke model Gemini terbaik
+    (`gemini-4-carbon` / `gemini-4-neon`), lalu saring ulang dengan 7-Gate Deterministic Firewall.
     """
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
@@ -847,34 +1228,39 @@ def call_gemini_analyzer(dataset: Dict[str, Any], model: str = "gemini-flash-lat
     }
 
     prompt = (
-        "Kamu adalah analis kuantitatif meteorologi & prediction market Polymarket kelas dunia.\n"
-        "Tugasmu: analisis SEMUA data resmi METAR bandara (sumber resolusi langsung Polymarket), "
-        "jam matahari terbenam (sunset_local), tutupan awan, angin, prakiraan sisa jam Open-Meteo, "
-        "dan kedalaman orderbook CLOB (termasuk top3 levels & safe_buy_usd dengan batas slippage maks +2¢).\n\n"
-        "ATURAN WAJIB (RESOLUSI + PROTEKSI LIKUIDITAS):\n"
-        "- Hanya routine METAR (bukan SPECI) pada tanggal lokal stasiun yang dihitung.\n"
-        "- Pembulatan half-up (16.5 -> 17, -8.5 -> -8).\n"
-        "- Jika suhu maks METAR hari ini sudah melampaui batas atas bracket, bracket itu 100% KALAH (BUY NO pasti menang).\n"
-        "- PROTEKSI SLIPPAGE SANGAT PENTING: JANGAN PERNAH menyarankan beli penuh $100 jika likuiditas di harga wajar "
-        "(yes_safe_buy_usd / no_safe_buy_usd) hanya $5 atau $15! Set `recommended_buy_usd` <= `safe_buy_usd` dan "
-        "wajib berikan `max_limit_price` (pakai Limit Order, bukan Market Order), serta hitung `est_net_profit_usd` "
-        "sesuai `safe_profit` (bukan angka khayalan $100 kalau bukunya tipis!).\n"
-        "- Hindari menyarankan bracket jika `safe_buy_usd < 5` atau `safe_profit < 0.25`.\n\n"
-        "Pilih 3 sampai 6 saran pembelian TERBAIK dengan estimasi probabilitas kemenangan >= 94% (utamakan >= 98%) "
-        "yang masih memiliki profit bersih positif. Urutkan dari yang paling aman & paling likuid.\n"
+        "Kamu adalah Chief Quantitative Risk Officer untuk Polymarket Weather Markets.\n"
+        "MISI UTAMA: PELESTARIAN MODAL (CAPITAL PRESERVATION). Pada harga beli $0.95-$0.98, "
+        "1 kali kekalahan (-$100) menghapus 20 sampai 40 kali kemenangan (+$2.50 - +$5.00). "
+        "Oleh karena itu, JANGAN PERNAH MEMAKSAKAN REKOMENDASI!\n\n"
+        "Jika TIDAK ADA peluang yang benar-benar memiliki probabilitas kemenangan objektif >= 98.5% "
+        "dengan bukti fisika/multi-model yang kokoh dan +EV, WAJIB kembalikan `\"top_picks\": []`!\n\n"
+        "ATURAN KETAT ANTI-RUGI (WAJIB DIPATUHI 100%):\n"
+        "1. Sumber resolusi resmi adalah routine METAR bandara (bukan SPECI) pada tanggal lokal stasiun, pembulatan half-up (16.5 -> 17, -8.5 -> -8).\n"
+        "2. BEDAKAN EXACT BRACKET (`lo == hi`, misal '20°C') vs OPEN BRACKET (`or higher`/`or below`).\n"
+        "   - Untuk exact bracket `highest` (misal '20°C'), suhu sudah menyentuh 20°C pada siang hari BUKAN 'menang mutlak'! "
+        "     Jika masih SEBELUM sunset (`is_after_sunset == false`), suhu masih bisa naik ke 21°C dan BUY YES '20°C' akan KALAH 100%.\n"
+        "   - DILARANG menyarankan BUY YES pada bounded/exact bracket `highest` sebelum `is_after_sunset == true` dan suhu turun >= 2.5°C dari puncak!\n"
+        "3. LOCK MATEMATIS 99.5%+: Hanya berlaku jika `metar_obs_max_rounded > hi` (untuk highest -> BUY NO) atau `metar_obs_min_rounded < lo` (untuk lowest -> BUY NO).\n"
+        "4. MULTI-MODEL CONSENSUS (ECMWF + GFS + best_match): Periksa `fc_rem_models`, `fc_rem_max_worst`/`fc_rem_min_worst`, dan `model_spread_c`. "
+        "   DILARANG menyarankan taruhan jika `model_spread_c > 2.2°C` atau jarak bracket ke prakiraan worst-case < 2.5°C (4.5°F)!\n"
+        "5. KONSENSUS PASAR: Jika bukan lock matematis METAR dan harga pasar CLOB (`yes_ask`/`no_ask`) < 0.85, DILARANG mengklaim 98.5%+ (pasar mengetahui faktor lokal yang tidak tampak).\n"
+        "6. DATA SEGAR: Tolak event jika `metar_stale == true` (> 90 menit).\n"
+        "7. PROTEKSI SLIPPAGE & +EV: Wajib gunakan `safe_buy_usd`, `safe_limit`, `safe_vwap`, `safe_profit`, `safe_breakeven_pct`. "
+        "   Wajib `safe_buy_usd >= 5`, `safe_profit >= 0.25`, dan `win_probability_pct - safe_breakeven_pct >= 0.8%`.\n\n"
+        "Pilih 0 sampai 5 saran TERBAIK yang benar-benar memenuhi standar >= 98.5% (boleh 0 jika pasar belum punya lock-in!).\n"
         "Jawab HANYA dalam JSON ketat sesuai skema berikut:\n"
         "{\n"
-        '  "summary_id": "ringkasan kondisi pasar cuaca 24 jam & peluang terbaik saat ini (2-3 kalimat)",\n'
+        '  "summary_id": "ringkasan jujur kondisi pasar cuaca 24 jam, alasan kenapa aman atau kenapa sebaiknya tahan modal (2-3 kalimat)",\n'
         '  "top_picks": [\n'
         "    {\n"
         '      "rank": 1,\n'
         '      "event_title": "persis seperti di data",\n'
         '      "url": "https://polymarket.com/event/...",\n'
         '      "icao": "SAEZ",\n'
-        '      "hours_remaining": 13.7,\n'
+        '      "hours_remaining": 3.2,\n'
         '      "bracket": "31°C",\n'
         '      "action": "BUY YES atau BUY NO",\n'
-        '      "win_probability_pct": 99.2,\n'
+        '      "win_probability_pct": 99.3,\n'
         '      "vwap_price": 0.96,\n'
         '      "max_limit_price": 0.98,\n'
         '      "recommended_buy_usd": 100.0,\n'
@@ -882,9 +1268,9 @@ def call_gemini_analyzer(dataset: Dict[str, Any], model: str = "gemini-flash-lat
         '      "shares_to_buy": 104.1,\n'
         '      "fillable_budget": true,\n'
         '      "est_net_profit_usd": 4.13,\n'
-        '      "risk_level": "Sangat Rendah | Rendah | Sedang",\n'
-        '      "reasoning_id": "penjelasan detail berbasis METAR, sunset, prakiraan sisa jam, dan kedalaman orderbook",\n'
-        '      "caution_id": "risiko tail/pembulatan 0.5 derajat atau peringatan jika likuiditas tipis"\n'
+        '      "risk_level": "Sangat Rendah | Rendah",\n'
+        '      "reasoning_id": "penjelasan berbasis METAR resmi, sunset, multi-model ECMWF/GFS, breakeven+fee, dan orderbook",\n'
+        '      "caution_id": "risiko tail/pembulatan 0.5 derajat, T-group, atau batas Limit Order"\n'
         "    }\n"
         "  ]\n"
         "}\n\n"
@@ -894,22 +1280,22 @@ def call_gemini_analyzer(dataset: Dict[str, Any], model: str = "gemini-flash-lat
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
-            "temperature": 0.1,
+            "temperature": 0.0,
             "responseMimeType": "application/json",
         },
     }
     models_to_try = list(dict.fromkeys([
-        model, "gemini-3-flash-preview", "gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"
+        model, "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-3.5-flash-lite"
     ]))
     last_err = ""
     for m_name in models_to_try:
         url = f"{GEMINI_API_BASE}/{m_name}:generateContent"
         try:
-            resp = http_json(url, payload=body, timeout=35, extra_headers={"x-goog-api-key": api_key})
+            resp = http_json(url, payload=body, timeout=75, extra_headers={"x-goog-api-key": api_key})
             text = resp["candidates"][0]["content"]["parts"][0]["text"]
             parsed = json.loads(text)
             parsed["model_used"] = m_name
-            return parsed
+            return validate_and_filter_gemini_picks(parsed, dataset, min_win_prob_pct=98.5)
         except urllib.error.HTTPError as exc:
             err_body = ""
             try:
@@ -934,48 +1320,55 @@ def call_gemini_analyzer(dataset: Dict[str, Any], model: str = "gemini-flash-lat
 def print_weather_report(dataset: Dict[str, Any], gemini_res: Optional[Dict[str, Any]]) -> None:
     print("=" * 82)
     print(
-        f"POLYMARKET WEATHER BOT (24 JAM) | {dataset['scanned_at_utc']} | {dataset['scan_seconds']}s | "
+        f"POLYMARKET WEATHER BOT (24 JAM · STRICT 99% GATE) | {dataset['scanned_at_utc']} | {dataset['scan_seconds']}s | "
         f"Event Dianalisis: {dataset['events_analyzed']}"
     )
     print("=" * 82)
 
     if gemini_res and not gemini_res.get("error"):
-        print(f"\n>>> HASIL ANALISA GEMINI AI ({gemini_res.get('model_used')}) <<<")
+        print(f"\n>>> HASIL ANALISA GEMINI AI ({gemini_res.get('model_used')}) + 7-GATE FIREWALL <<<")
         print("Ringkasan:", gemini_res.get("summary_id", ""))
-        for i, p in enumerate(gemini_res.get("top_picks") or [], 1):
+        picks = gemini_res.get("top_picks") or []
+        if not picks:
+            print("  [TAHAN MODAL] 0 rekomendasi lolos standar ketat >= 98.5% + EV positif.")
+        for i, p in enumerate(picks, 1):
             rec_usd = p.get("recommended_buy_usd", dataset["budget_usd"])
             lim_p = p.get("max_limit_price", p.get("vwap_price"))
             safe_liq = p.get("safe_liquidity_usd", "-")
             print(
-                f"\n  #{p.get('rank', i)} [{p.get('action')}] {p.get('event_title')} — '{p.get('bracket')}' ({p.get('icao')}, sisa {p.get('hours_remaining')}j)\n"
-                f"     Win Prob   : {p.get('win_probability_pct')}% | Limit Max: ${lim_p} (VWAP ${p.get('vwap_price')})\n"
-                f"     Saran Beli : ${rec_usd} ({p.get('shares_to_buy')} sh) | Likuiditas Aman: ${safe_liq} | Fillable Penuh: {p.get('fillable_budget')}\n"
+                f"\n  #{p.get('rank', i)} [{p.get('action')} · {p.get('lock_verified', 'VERIFIED')}] {p.get('event_title')} — '{p.get('bracket')}' ({p.get('icao')}, sisa {p.get('hours_remaining')}j)\n"
+                f"     Win Prob   : {p.get('win_probability_pct')}% (Breakeven+Fee: {p.get('breakeven_prob_pct')}%, EV: {p.get('ev_usd'):+.2f} USD / {p.get('ev_pct'):+.2f}%)\n"
+                f"     Limit Max  : ${lim_p} (VWAP ${p.get('vwap_price')}) | Saran Beli: ${rec_usd} ({p.get('shares_to_buy')} sh) | Likuiditas Aman: ${safe_liq}\n"
                 f"     Profit     : +${p.get('est_net_profit_usd')} (berdasar nominal aman) | Risiko: {p.get('risk_level')}\n"
                 f"     Alasan     : {p.get('reasoning_id')}\n"
                 f"     Waspada    : {p.get('caution_id')}\n"
                 f"     Link       : {p.get('url')}"
             )
+        rej = gemini_res.get("rejected_picks") or []
+        if rej:
+            print(f"\n  [Firewall Menolak {len(rej)} Kandidat Berisiko]:")
+            for r in rej:
+                print(f"    - TOLAK [{r.get('action')}] {r.get('event_title')} '{r.get('bracket')}': {r.get('reject_reason')}")
     elif gemini_res and gemini_res.get("error"):
         print(f"\n[Error Gemini API] {gemini_res.get('error')}")
     else:
         print("\n[Info] GEMINI_API_KEY belum diatur di .env — menampilkan hasil Detektor Meteorologi + METAR Resmi:")
 
-    print(f"\n>>> TOP BET PROBABILITAS HAMPIR 100% (Modal ${dataset['budget_usd']:.0f}) <<<")
+    print(f"\n>>> DETEKTOR LOCK-IN KETAT (>= 98.5% + EV POSITIF · Modal ${dataset['budget_usd']:.0f}) <<<")
     if not dataset["high_prob_bets"]:
-        print("  Belum ditemukan bet lock-in dengan profit bersih positif saat ini.")
+        print("  Belum ditemukan bet lock-in dengan margin fisika 99% & EV positif saat ini.")
         return
 
     for i, b in enumerate(dataset["high_prob_bets"][:10], 1):
         s = b["sim_100"]
         print(
             f"\n#{i} [{b['side']} · {b['lock_type']}] {b['event_title']} — Bracket: '{b['bracket']}' ({b['icao']})\n"
-            f"   Waktu Lokal : {b['local_now']} ({b['station_tz']}) | Sisa: {b['hours_remaining']} jam\n"
-            f"   Data Cuaca  : METAR Maks={b['metar_obs_max']}°{b['unit']} (bulat {b['metar_obs_max_rounded']}°{b['unit']}) | "
-            f"Terbaru={b['latest_temp']}°{b['unit']} | Prakiraan Sisa={b['fc_rem_max']}°{b['unit']}\n"
-            f"   Peluang     : Est. Menang {b['est_win_prob_pct']}% vs Harga Pasar ${b['market_price']:.3f} (Edge {b['edge_pct']:+.1f}%)\n"
-            f"   Modal $100  : Bisa penuh={'YA' if s['fillable_100'] else 'SEBAGIAN ($'+str(s['spent_usd'])+')'} | "
-            f"Best Depth=${s['best_depth_usd']:,.0f} | Beli {s['shares']} sh (Fee ${s['fee_usd']}) -> "
-            f"PROFIT BERSIH: +${s['net_profit_if_win_usd']:.2f} (+{s['roi_if_win_pct']}%)\n"
+            f"   Waktu Lokal : {b['local_now']} (sunset {b.get('sunset_local') or '-'}, sisa {b['hours_remaining']} jam)\n"
+            f"   Data Cuaca  : METAR={b['metar_obs_max']}°{b['unit']} (bulat {b['metar_obs_max_rounded']}°{b['unit']}) | "
+            f"Terbaru={b['latest_temp']}°{b['unit']} | Worst-Case 3 Model={b['fc_rem_max']}°{b['unit']} (Spread {b['model_spread_c']}°C)\n"
+            f"   Peluang/EV  : Est. Menang {b['est_win_prob_pct']}% vs Breakeven+Fee {b['breakeven_prob_pct']}% (Edge {b['edge_pct']:+.1f}%, EV {b['ev_usd']:+.2f} USD)\n"
+            f"   Order Aman  : Beli ${s['safe_buy_usd']} @ Limit <= ${s['safe_limit_price']} (VWAP ${s['safe_vwap']}, {s['safe_shares']} sh, Fee ${s['safe_fee_usd']}) -> "
+            f"PROFIT BERSIH: +${s['safe_net_profit_usd']:.2f} (+{s['safe_roi_pct']}%)\n"
             f"   Alasan      : {b['reason']}\n"
             f"   Link        : {b['url']}"
         )
@@ -984,10 +1377,10 @@ def print_weather_report(dataset: Dict[str, Any], gemini_res: Optional[Dict[str,
 def main() -> None:
     load_dotenv_simple(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
-    parser = argparse.ArgumentParser(description="Polymarket 24h Weather Bot + Gemini AI Analyzer")
+    parser = argparse.ArgumentParser(description="Polymarket 24h Weather Bot + Gemini 4 Carbon Strict 99% Analyzer")
     parser.add_argument("--max-events", type=int, default=35, help="Jumlah event cuaca teraktif (default: 35)")
     parser.add_argument("--capital", type=float, default=100.0, help="Simulasi modal USD (default: 100)")
-    parser.add_argument("--gemini-model", type=str, default="gemini-flash-latest", help="Model Gemini API (default: gemini-flash-latest)")
+    parser.add_argument("--gemini-model", type=str, default="gemini-4-carbon", help="Model Gemini API (default: gemini-4-carbon)")
     parser.add_argument("--watch", action="store_true", help="Pantau berkala terus-menerus")
     parser.add_argument("--interval", type=int, default=120, help="Interval scan detik saat --watch (default: 120)")
     parser.add_argument("--json-out", type=str, default="weather_latest.json", help="File simpan output JSON")

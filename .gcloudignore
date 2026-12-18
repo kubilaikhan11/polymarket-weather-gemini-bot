@@ -1,0 +1,17 @@
+.git/
+.gitignore
+.env
+.env.*
+*.json
+__pycache__/
+*.pyc
+.venv/
+venv/
+.cache/
+README.md
+AGENTS.md
+render.yaml
+deploy_gcp.sh
+overnight_bot.py
+scanner.py
+server.py

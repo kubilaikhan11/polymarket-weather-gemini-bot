@@ -1,22 +1,30 @@
 #!/usr/bin/env python3
 """
 Google Cloud Run Full-Stack Web App:
-Polymarket 24-Hour Weather Scanner + Gemini AI Analyzer
+Polymarket 24-Hour Weather Scanner + Gemini 4 Carbon Strict 99% Analyzer
+(Dilengkapi Autentikasi Login Cookie HMAC-SHA256 & Secret Manager)
 
 Endpoint:
-  GET /             -> Dashboard Web Interaktif (otomatis scan & tampilkan analisa Gemini)
-  GET /api/analyze  -> JSON hasil scan live METAR + Open-Meteo + CLOB + Gemini AI
-                       Query params: capital=100, max_events=35, model=gemini-2.5-flash, force=0
-  GET /healthz      -> Health check untuk Google Cloud Run
+  GET  /             -> Dashboard Web Interaktif (wajib login jika auth aktif)
+  GET  /login        -> Halaman Login Akses Pribadi
+  POST /login        -> Verifikasi kredensial & terbitkan cookie sesi HttpOnly
+  GET  /logout       -> Hapus sesi & kembali ke halaman login
+  GET  /api/analyze  -> JSON hasil scan live METAR + Ensemble ECMWF/GFS + CLOB + Gemini 4 (wajib login)
+  GET  /healthz      -> Health check untuk Google Cloud Run
 """
 
+import base64
+import hashlib
+import hmac
+import http.cookies
 import http.server
 import json
 import os
+import secrets
 import threading
 import time
 import urllib.parse
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional, Tuple
 
 import weather_gemini_bot as wb
 
@@ -24,6 +32,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 wb.load_dotenv_simple(os.path.join(BASE_DIR, ".env"))
 
 CACHE_LOCK = threading.Lock()
+SCAN_LOCK = threading.Lock()
 CACHE_TTL_SEC = int(os.environ.get("CACHE_TTL_SEC", "60"))
 CACHE: Dict[str, Any] = {
     "key": None,
@@ -31,7 +40,169 @@ CACHE: Dict[str, Any] = {
     "data": None,
 }
 
+ALLOWED_MODELS = (
+    "gemini-4-carbon",
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+)
+
 UI_PATH = os.path.join(BASE_DIR, "webapp_ui.html")
+SESSION_COOKIE_NAME = "pw_session"
+SESSION_TTL_SEC = 7 * 24 * 3600  # 7 hari
+
+# Rate limiter sederhana anti brute-force login (maks 8 gagal per 5 menit per IP)
+LOGIN_LOCK = threading.Lock()
+LOGIN_FAILS: Dict[str, List[float]] = {}
+MAX_LOGIN_FAILS = 8
+LOGIN_WINDOW_SEC = 300
+
+_EPHEMERAL_SESSION_SECRET = secrets.token_hex(32)
+
+
+def _load_auth_config() -> Tuple[str, str, str]:
+    """
+    Baca kredensial login dari environment / Secret Manager tanpa hardcode di kode.
+    Mendukung `APP_AUTH_SECRET_JSON` (JSON: {"user","pass","session_secret"})
+    atau variabel terpisah `APP_AUTH_USER`, `APP_AUTH_PASS`, `APP_SESSION_SECRET`.
+    """
+    user = ""
+    password = ""
+    session_secret = ""
+
+    raw_json = os.environ.get("APP_AUTH_SECRET_JSON", "").strip()
+    if raw_json:
+        try:
+            obj = json.loads(raw_json)
+            user = str(obj.get("user") or "").strip()
+            password = str(obj.get("pass") or "")
+            session_secret = str(obj.get("session_secret") or "").strip()
+        except Exception:
+            pass
+
+    if not user:
+        user = os.environ.get("APP_AUTH_USER", "").strip()
+    if not password:
+        password = os.environ.get("APP_AUTH_PASS", "")
+    if not session_secret:
+        session_secret = os.environ.get("APP_SESSION_SECRET", "").strip()
+
+    if not session_secret:
+        # Turunkan deterministik dari password jika disediakan agar sesi tetap konsisten antar instance Cloud Run
+        if user and password:
+            session_secret = hashlib.sha256(f"pw-session-v1:{user}:{password}".encode("utf-8")).hexdigest()
+        else:
+            session_secret = _EPHEMERAL_SESSION_SECRET
+
+    return user, password, session_secret
+
+
+AUTH_USER, AUTH_PASS, SESSION_SECRET = _load_auth_config()
+AUTH_ENABLED = bool(AUTH_USER and AUTH_PASS)
+
+
+def _sign_session(username: str, exp_ts: int) -> str:
+    payload = f"{username}|{exp_ts}".encode("utf-8")
+    sig = hmac.new(SESSION_SECRET.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    token = base64.urlsafe_b64encode(f"{username}|{exp_ts}|{sig}".encode("utf-8")).decode("ascii")
+    return token
+
+
+def _verify_session_token(token: str) -> Optional[str]:
+    if not token:
+        return None
+    try:
+        decoded = base64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8")
+        parts = decoded.split("|")
+        if len(parts) != 3:
+            return None
+        username, exp_str, sig = parts
+        exp_ts = int(exp_str)
+        if exp_ts < int(time.time()):
+            return None
+        if not hmac.compare_digest(username, AUTH_USER):
+            return None
+        expected_sig = hmac.new(
+            SESSION_SECRET.encode("utf-8"),
+            f"{username}|{exp_ts}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(sig, expected_sig):
+            return None
+        return username
+    except Exception:
+        return None
+
+
+def _render_login_html(error_msg: str = "") -> bytes:
+    err_html = (
+        f'<div class="err-box">{error_msg}</div>' if error_msg else ""
+    )
+    html = f"""<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Login — Polymarket Weather 24h &amp; Gemini 4 Carbon</title>
+  <style>
+    :root {{
+      --bg: #f8fafc; --card: #ffffff; --border: #e2e8f0;
+      --fg: #0f172a; --muted: #475569; --primary: #0f766e; --primary-fg: #ffffff; --error: #b91c1c;
+    }}
+    @media (prefers-color-scheme: dark) {{
+      :root {{
+        --bg: #0b1117; --card: #121a24; --border: #263447;
+        --fg: #f1f5f9; --muted: #94a3b8; --primary: #14b8a6; --primary-fg: #042f2e; --error: #f87171;
+      }}
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg); color: var(--fg); padding: 16px;
+    }}
+    .box {{
+      width: 100%; max-width: 390px; background: var(--card); border: 1px solid var(--border);
+      border-radius: 14px; padding: 26px 24px; box-shadow: 0 10px 30px rgba(0,0,0,0.08);
+    }}
+    h1 {{ margin: 0 0 6px; font-size: 20px; letter-spacing: -0.02em; }}
+    .sub {{ color: var(--muted); font-size: 13px; margin-bottom: 20px; }}
+    label {{ display: block; font-size: 12.5px; font-weight: 600; color: var(--muted); margin-bottom: 6px; }}
+    input {{
+      width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--bg); color: var(--fg); font-size: 14px; margin-bottom: 14px;
+    }}
+    input:focus {{ outline: 2px solid var(--primary); border-color: transparent; }}
+    button {{
+      width: 100%; padding: 11px 14px; border-radius: 8px; border: none;
+      background: var(--primary); color: var(--primary-fg); font-weight: 700; font-size: 14px; cursor: pointer;
+    }}
+    button:hover {{ opacity: 0.94; }}
+    .err-box {{
+      background: rgba(185, 28, 28, 0.12); color: var(--error); border: 1px solid var(--error);
+      border-radius: 8px; padding: 10px 12px; font-size: 13px; margin-bottom: 14px;
+    }}
+    .foot {{ margin-top: 14px; text-align: center; font-size: 12px; color: var(--muted); }}
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h1>Radar Cuaca 24-Jam</h1>
+    <div class="sub">Akses privat Polymarket Weather &amp; Gemini 4 Carbon. Masuk untuk membuka dashboard.</div>
+    {err_html}
+    <form method="POST" action="/login" autocomplete="on">
+      <label for="username">Username</label>
+      <input id="username" name="username" type="text" required autofocus autocomplete="username" />
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" required autocomplete="current-password" />
+      <button type="submit">Masuk ke Dashboard</button>
+    </form>
+    <div class="foot">Sesi aman (HttpOnly Cookie &middot; 7 hari)</div>
+  </div>
+</body>
+</html>"""
+    return html.encode("utf-8")
 
 
 def run_live_analysis(capital: float, max_events: int, model: str, force: bool = False) -> Dict[str, Any]:
@@ -50,30 +221,70 @@ def run_live_analysis(capital: float, max_events: int, model: str, force: bool =
             cached["cache_age_sec"] = round(now - CACHE["updated_at"], 1)
             return cached
 
-    t0 = time.time()
-    dataset = wb.collect_weather_intelligence(max_events=max_events, budget_usd=capital)
-    gemini_enabled = bool(os.environ.get("GEMINI_API_KEY", "").strip())
-    gemini_res = wb.call_gemini_analyzer(dataset, model=model) if gemini_enabled else None
+    # Single-flight lock: cegah 2 tab/auto-scan menembak Gemini API bersamaan
+    with SCAN_LOCK:
+        now = time.time()
+        with CACHE_LOCK:
+            if (
+                not force
+                and CACHE["data"] is not None
+                and CACHE["key"] == cache_key
+                and (now - CACHE["updated_at"]) < CACHE_TTL_SEC
+            ):
+                cached = dict(CACHE["data"])
+                cached["from_cache"] = True
+                cached["cache_age_sec"] = round(now - CACHE["updated_at"], 1)
+                return cached
 
-    result = {
-        **dataset,
-        "gemini_enabled": gemini_enabled,
-        "gemini_model": model,
-        "gemini_analysis": gemini_res,
-        "total_seconds": round(time.time() - t0, 2),
-        "from_cache": False,
-        "cache_age_sec": 0.0,
-    }
+        t0 = time.time()
+        dataset = wb.collect_weather_intelligence(max_events=max_events, budget_usd=capital)
+        gemini_enabled = bool(os.environ.get("GEMINI_API_KEY", "").strip())
+        gemini_res = wb.call_gemini_analyzer(dataset, model=model) if gemini_enabled else None
 
-    with CACHE_LOCK:
-        CACHE["key"] = cache_key
-        CACHE["updated_at"] = time.time()
-        CACHE["data"] = result
+        result = {
+            **dataset,
+            "gemini_enabled": gemini_enabled,
+            "gemini_model": model,
+            "gemini_analysis": gemini_res,
+            "total_seconds": round(time.time() - t0, 2),
+            "from_cache": False,
+            "cache_age_sec": 0.0,
+        }
 
-    return result
+        with CACHE_LOCK:
+            CACHE["key"] = cache_key
+            CACHE["updated_at"] = time.time()
+            CACHE["data"] = result
+
+        return result
 
 
 class WeatherWebHandler(http.server.BaseHTTPRequestHandler):
+    def _client_ip(self) -> str:
+        xff = self.headers.get("X-Forwarded-For", "")
+        if xff:
+            return xff.split(",")[0].strip()
+        return self.client_address[0] if self.client_address else "unknown"
+
+    def _is_https(self) -> bool:
+        return self.headers.get("X-Forwarded-Proto", "").lower() == "https"
+
+    def _is_authenticated(self) -> bool:
+        if not AUTH_ENABLED:
+            return True
+        raw_cookie = self.headers.get("Cookie", "")
+        if not raw_cookie:
+            return False
+        jar = http.cookies.SimpleCookie()
+        try:
+            jar.load(raw_cookie)
+        except Exception:
+            return False
+        morsel = jar.get(SESSION_COOKIE_NAME)
+        if not morsel:
+            return False
+        return _verify_session_token(morsel.value) is not None
+
     def _send_json(self, code: int, payload: Any) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
@@ -82,21 +293,73 @@ class WeatherWebHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_html(self, code: int, html_bytes: bytes, extra_headers: Optional[List[Tuple[str, str]]] = None) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        for hk, hv in (extra_headers or []):
+            self.send_header(hk, hv)
+        self.end_headers()
+        self.wfile.write(html_bytes)
+
+    def _redirect(self, location: str, code: int = 302, extra_headers: Optional[List[Tuple[str, str]]] = None) -> None:
+        self.send_response(code)
+        self.send_header("Location", location)
+        self.send_header("Cache-Control", "no-store")
+        for hk, hv in (extra_headers or []):
+            self.send_header(hk, hv)
+        self.end_headers()
+
+    def _cookie_header(self, value: str, max_age: int) -> str:
+        attrs = [
+            f"{SESSION_COOKIE_NAME}={value}",
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Lax",
+            f"Max-Age={max_age}",
+        ]
+        if self._is_https():
+            attrs.append("Secure")
+        return "; ".join(attrs)
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
 
+        if parsed.path == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+            return
+
         if parsed.path == "/healthz":
-            self._send_json(200, {"status": "ok", "gemini_key_configured": bool(os.environ.get("GEMINI_API_KEY", "").strip())})
+            self._send_json(200, {
+                "status": "ok",
+                "gemini_key_configured": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
+                "auth_enabled": AUTH_ENABLED,
+            })
+            return
+
+        if parsed.path == "/login":
+            if self._is_authenticated():
+                self._redirect("/")
+                return
+            self._send_html(200, _render_login_html())
+            return
+
+        if parsed.path == "/logout":
+            self._redirect("/login", code=303, extra_headers=[("Set-Cookie", self._cookie_header("", 0))])
             return
 
         if parsed.path == "/api/analyze":
+            if not self._is_authenticated():
+                self._send_json(401, {"error": "Unauthorized. Silakan login terlebih dahulu."})
+                return
             qs = urllib.parse.parse_qs(parsed.query)
             try:
                 capital = max(10.0, min(10000.0, float(qs.get("capital", ["100"])[0])))
                 max_events = max(10, min(50, int(qs.get("max_events", ["35"])[0])))
-                model = qs.get("model", [os.environ.get("GEMINI_MODEL", "gemini-3-flash-preview")])[0]
-                if model not in ("gemini-3-flash-preview", "gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"):
-                    model = "gemini-3-flash-preview"
+                model = qs.get("model", [os.environ.get("GEMINI_MODEL", "gemini-4-carbon")])[0]
+                if model not in ALLOWED_MODELS:
+                    model = "gemini-4-carbon"
                 force = qs.get("force", ["0"])[0] == "1"
                 data = run_live_analysis(capital=capital, max_events=max_events, model=model, force=force)
                 self._send_json(200, data)
@@ -105,19 +368,90 @@ class WeatherWebHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if parsed.path in ("/", "/index.html"):
+            if not self._is_authenticated():
+                self._redirect("/login")
+                return
             try:
                 with open(UI_PATH, "rb") as f:
                     html = f.read()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(html)
+                self._send_html(200, html)
             except FileNotFoundError:
                 self._send_json(500, {"error": "webapp_ui.html tidak ditemukan"})
             return
 
         self._send_json(404, {"error": "Not found"})
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+
+        if parsed.path == "/logout":
+            self._redirect("/login", code=303, extra_headers=[("Set-Cookie", self._cookie_header("", 0))])
+            return
+
+        if parsed.path != "/login":
+            self._send_json(404, {"error": "Not found"})
+            return
+
+        if not AUTH_ENABLED:
+            self._redirect("/", code=303)
+            return
+
+        # Cek rate-limit brute-force per IP
+        ip = self._client_ip()
+        now = time.time()
+        with LOGIN_LOCK:
+            recent_fails = [t for t in LOGIN_FAILS.get(ip, []) if (now - t) < LOGIN_WINDOW_SEC]
+            LOGIN_FAILS[ip] = recent_fails
+            if len(recent_fails) >= MAX_LOGIN_FAILS:
+                self._send_html(429, _render_login_html("Terlalu banyak percobaan gagal. Coba lagi dalam 5 menit."))
+                return
+
+        try:
+            length = min(4096, int(self.headers.get("Content-Length", "0")))
+        except ValueError:
+            length = 0
+        raw_body = self.rfile.read(length).decode("utf-8", errors="ignore")
+        ctype = (self.headers.get("Content-Type") or "").lower()
+
+        username = ""
+        password = ""
+        if "application/json" in ctype:
+            try:
+                obj = json.loads(raw_body)
+                username = str(obj.get("username") or "").strip()
+                password = str(obj.get("password") or "")
+            except Exception:
+                pass
+        else:
+            form = urllib.parse.parse_qs(raw_body, keep_blank_values=True)
+            username = (form.get("username") or [""])[0].strip()
+            password = (form.get("password") or [""])[0]
+
+        ok_user = hmac.compare_digest(username, AUTH_USER)
+        ok_pass = hmac.compare_digest(password, AUTH_PASS)
+        if ok_user and ok_pass:
+            with LOGIN_LOCK:
+                LOGIN_FAILS.pop(ip, None)
+            exp_ts = int(time.time()) + SESSION_TTL_SEC
+            token = _sign_session(AUTH_USER, exp_ts)
+            cookie_val = self._cookie_header(token, SESSION_TTL_SEC)
+            if "application/json" in ctype:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Set-Cookie", cookie_val)
+                self.end_headers()
+                self.wfile.write(b'{"ok": true}')
+            else:
+                self._redirect("/", code=303, extra_headers=[("Set-Cookie", cookie_val)])
+            return
+
+        with LOGIN_LOCK:
+            LOGIN_FAILS.setdefault(ip, []).append(now)
+
+        if "application/json" in ctype:
+            self._send_json(401, {"error": "Username atau password salah."})
+        else:
+            self._send_html(401, _render_login_html("Username atau password salah."))
 
     def log_message(self, fmt: str, *args: Any) -> None:
         print(f"[http] {self.address_string()} - {fmt % args}", flush=True)
@@ -126,8 +460,13 @@ class WeatherWebHandler(http.server.BaseHTTPRequestHandler):
 def main() -> None:
     port = int(os.environ.get("PORT", "8080"))
     server = http.server.ThreadingHTTPServer(("0.0.0.0", port), WeatherWebHandler)
-    has_key = "AKTIF" if os.environ.get("GEMINI_API_KEY", "").strip() else "BELUM DISET (mode detektor meteorologi saja)"
-    print(f"Polymarket Weather + Gemini WebApp aktif di http://0.0.0.0:{port} | GEMINI_API_KEY: {has_key}", flush=True)
+    has_key = "AKTIF" if os.environ.get("GEMINI_API_KEY", "").strip() else "BELUM DISET"
+    auth_state = "AKTIF (Private Login)" if AUTH_ENABLED else "NONAKTIF (Dev Lokal)"
+    print(
+        f"Polymarket Weather + Gemini 4 Carbon WebApp aktif di http://0.0.0.0:{port} | "
+        f"GEMINI_API_KEY: {has_key} | AUTH: {auth_state}",
+        flush=True,
+    )
     server.serve_forever()
 
 
