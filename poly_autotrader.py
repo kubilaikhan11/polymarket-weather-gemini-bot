@@ -414,7 +414,7 @@ class LivePolymarketClient:
 
             activities: List[Dict[str, Any]] = []
             try:
-                for page in self.client.list_activity(user=user_addr, page_size=50):
+                for page in self.client.list_activity(user=user_addr, page_size=100):
                     for a in (getattr(page, "items", None) or ()):
                         tp_raw = getattr(a, "type", "ACTIVITY")
                         tp_str = str(getattr(tp_raw, "value", tp_raw)).upper()
@@ -443,7 +443,7 @@ class LivePolymarketClient:
                             "tx_hash": txh,
                             "tx_url": f"https://polygonscan.com/tx/{txh}" if txh else "",
                         })
-                    if len(activities) >= 50:
+                    if len(activities) >= 200:
                         break
             except Exception as exc:
                 self.last_error = f"Gagal tarik riwayat aktivitas: {str(exc)[:140]}"
@@ -517,6 +517,155 @@ class LivePolymarketClient:
             except Exception:
                 pass
 
+            # Normalisasi closed_positions dari list_positions & rekonstruksi posisi yang sudah TP / SL / Redeem dari activities
+            active_keys = {
+                (str(x.get("title") or "").strip().lower(), str(x.get("outcome") or "").strip().lower())
+                for x in active_positions
+            }
+            existing_closed_keys: Set[Tuple[str, str]] = set()
+            norm_closed: List[Dict[str, Any]] = []
+            for c in closed_positions:
+                ck = (str(c.get("title") or "").strip().lower(), str(c.get("outcome") or "").strip().lower())
+                existing_closed_keys.add(ck)
+                cost_u = float(c.get("cost_usd") or 0.0)
+                real_u = float(c.get("realized_pnl_usd") or 0.0)
+                proc_u = round(max(0.0, cost_u + real_u), 4)
+                tot_sz = float(c.get("total_size") or 0.0)
+                exit_px = round(proc_u / tot_sz, 4) if tot_sz > 0 else 0.0
+                roi_pct = round((real_u / cost_u) * 100.0, 2) if cost_u > 0 else 0.0
+                is_win = real_u >= 0.0
+                norm_closed.append({
+                    **c,
+                    "exit_type": "SETTLED_WIN" if is_win else "SETTLED_LOSS",
+                    "status": "SELESAI (WIN)" if is_win else "SELESAI (LOSS)",
+                    "proceeds_usd": proc_u,
+                    "exit_price": exit_px,
+                    "roi_pct": roi_pct,
+                    "closed_at_wib": c.get("end_date") or c.get("entry_at_wib") or "-",
+                    "closed_ts_utc": str(c.get("end_date") or ""),
+                    "buy_count": 1,
+                    "sell_count": 1,
+                    "tx_hash": "",
+                    "tx_url": "",
+                })
+
+            # Rekonstruksi posisi yang ditutup lewat TP / SL / REDEEM dari riwayat aktivitas Polymarket
+            act_groups: Dict[Tuple[str, str], Dict[str, Any]] = {}
+            for a in activities:
+                tp = str(a.get("type") or "").upper()
+                if tp not in ("TRADE", "REDEEM"):
+                    continue
+                ttl = str(a.get("title") or "").strip()
+                outc = str(a.get("outcome") or "-").strip()
+                if not ttl:
+                    continue
+                gk = (ttl.lower(), outc.lower())
+                g = act_groups.setdefault(gk, {
+                    "title": ttl,
+                    "outcome": outc,
+                    "url": a.get("url") or "https://polymarket.com",
+                    "buy_shares": 0.0,
+                    "buy_cost": 0.0,
+                    "buy_count": 0,
+                    "sell_shares": 0.0,
+                    "sell_proceeds": 0.0,
+                    "sell_count": 0,
+                    "redeem_usd": 0.0,
+                    "first_buy_utc": "",
+                    "first_buy_wib": "-",
+                    "last_exit_utc": "",
+                    "last_exit_wib": "-",
+                    "exit_tx_hash": "",
+                    "exit_tx_url": "",
+                })
+                if a.get("url") and (not g["url"] or g["url"] == "https://polymarket.com"):
+                    g["url"] = a["url"]
+                ts_u = str(a.get("ts_utc") or "")
+                ts_w = str(a.get("ts_wib") or "-")
+                side = str(a.get("side") or "").upper()
+                sh = float(a.get("shares") or 0.0)
+                amt = float(a.get("amount_usd") or 0.0)
+                if tp == "TRADE" and side == "BUY":
+                    g["buy_shares"] += sh
+                    g["buy_cost"] += amt
+                    g["buy_count"] += 1
+                    if not g["first_buy_utc"] or (ts_u and ts_u < g["first_buy_utc"]):
+                        g["first_buy_utc"] = ts_u
+                        g["first_buy_wib"] = ts_w
+                elif tp == "TRADE" and side == "SELL":
+                    g["sell_shares"] += sh
+                    g["sell_proceeds"] += amt
+                    g["sell_count"] += 1
+                    if not g["last_exit_utc"] or (ts_u and ts_u > g["last_exit_utc"]):
+                        g["last_exit_utc"] = ts_u
+                        g["last_exit_wib"] = ts_w
+                        g["exit_tx_hash"] = a.get("tx_hash") or ""
+                        g["exit_tx_url"] = a.get("tx_url") or ""
+                elif tp == "REDEEM":
+                    g["redeem_usd"] += amt
+                    if not g["last_exit_utc"] or (ts_u and ts_u > g["last_exit_utc"]):
+                        g["last_exit_utc"] = ts_u
+                        g["last_exit_wib"] = ts_w
+                        g["exit_tx_hash"] = a.get("tx_hash") or ""
+                        g["exit_tx_url"] = a.get("tx_url") or ""
+
+            for gk, g in act_groups.items():
+                if gk in active_keys or gk in existing_closed_keys:
+                    continue
+                if g["sell_shares"] <= 0.0001 and g["redeem_usd"] <= 0.0001:
+                    continue
+                buy_sh = round(g["buy_shares"], 4)
+                sell_sh = round(g["sell_shares"], 4)
+                tot_sh = buy_sh if buy_sh > 0 else sell_sh
+                cost_u = round(g["buy_cost"], 4)
+                proc_u = round(g["sell_proceeds"] + g["redeem_usd"], 4)
+                real_u = round(proc_u - cost_u, 4)
+                avg_buy = round(cost_u / buy_sh, 4) if buy_sh > 0 else 0.0
+                avg_exit = round(proc_u / (sell_sh if sell_sh > 0 else tot_sh), 4) if tot_sh > 0 else 0.0
+                roi_pct = round((real_u / cost_u) * 100.0, 2) if cost_u > 0 else 0.0
+                if g["redeem_usd"] > 0.0001:
+                    exit_tp = "SETTLED_WIN" if real_u >= 0 else "SETTLED_LOSS"
+                    st_lbl = "SELESAI (WIN)" if real_u >= 0 else "SELESAI (LOSS)"
+                elif real_u >= 0.0:
+                    exit_tp = "TAKE_PROFIT"
+                    st_lbl = "TAKE PROFIT"
+                else:
+                    exit_tp = "STOP_LOSS"
+                    st_lbl = "STOP LOSS"
+
+                norm_closed.append({
+                    "title": g["title"],
+                    "outcome": g["outcome"],
+                    "status": st_lbl,
+                    "exit_type": exit_tp,
+                    "redeemable": False,
+                    "url": g["url"],
+                    "asset_id": "",
+                    "current_size": 0.0,
+                    "total_size": tot_sh,
+                    "avg_price": avg_buy,
+                    "exit_price": avg_exit,
+                    "current_price": avg_exit,
+                    "cost_usd": cost_u,
+                    "proceeds_usd": proc_u,
+                    "current_value_usd": 0.0,
+                    "unrealized_pnl_usd": 0.0,
+                    "realized_pnl_usd": real_u,
+                    "total_pnl_usd": real_u,
+                    "percent_pnl": roi_pct,
+                    "roi_pct": roi_pct,
+                    "entry_at_wib": g["first_buy_wib"],
+                    "closed_at_wib": g["last_exit_wib"],
+                    "closed_ts_utc": g["last_exit_utc"],
+                    "buy_count": g["buy_count"],
+                    "sell_count": g["sell_count"] + (1 if g["redeem_usd"] > 0 else 0),
+                    "tx_hash": g["exit_tx_hash"],
+                    "tx_url": g["exit_tx_url"],
+                })
+
+            norm_closed.sort(key=lambda x: str(x.get("closed_ts_utc") or ""), reverse=True)
+            closed_positions = norm_closed
+
             active_cost = round(sum(x["cost_usd"] for x in active_positions), 4)
             active_val = round(sum(x["current_value_usd"] for x in active_positions), 4)
             unr_total = round(sum(x["unrealized_pnl_usd"] for x in active_positions), 4)
@@ -525,8 +674,14 @@ class LivePolymarketClient:
                 + sum(x["realized_pnl_usd"] for x in closed_positions),
                 4,
             )
+            closed_cost = round(sum(x["cost_usd"] for x in closed_positions), 4)
+            closed_proc = round(sum(float(x.get("proceeds_usd") or 0.0) for x in closed_positions), 4)
+            win_cnt = sum(1 for x in closed_positions if float(x.get("realized_pnl_usd") or 0.0) >= 0.0)
+            loss_cnt = len(closed_positions) - win_cnt
+            win_rate = round((win_cnt / len(closed_positions)) * 100.0, 1) if closed_positions else 0.0
+
             pos_pnl = round(unr_total + real_total, 4)
-            tot_cost_all = round(active_cost + sum(x["cost_usd"] for x in closed_positions), 4)
+            tot_cost_all = round(active_cost + closed_cost, 4)
             unr_pct = round((unr_total / active_cost) * 100.0, 2) if active_cost > 0 else 0.0
             cash_bal = round(float(self.usdc_balance or 0.0), 4)
             tot_eq = round(cash_bal + active_val, 4)
@@ -549,7 +704,7 @@ class LivePolymarketClient:
                 "active_positions": active_positions,
                 "closed_positions": closed_positions,
                 "clob_open_orders": clob_open,
-                "activities": activities,
+                "activities": activities[:80],
                 "pnl_summary": {
                     "unrealized_pnl_usd": unr_total,
                     "unrealized_pnl_pct": unr_pct,
@@ -564,6 +719,11 @@ class LivePolymarketClient:
                     "pnl_basis_mode": pnl_basis_mode,
                     "active_cost_usd": active_cost,
                     "active_value_usd": active_val,
+                    "closed_cost_usd": closed_cost,
+                    "closed_proceeds_usd": closed_proc,
+                    "win_count": win_cnt,
+                    "loss_count": loss_cnt,
+                    "win_rate_pct": win_rate,
                     "total_cost_all_usd": tot_cost_all,
                     "cash_balance_usd": cash_bal,
                     "total_equity_usd": tot_eq,
@@ -2398,11 +2558,53 @@ class WeatherAutoTrader:
                 if oid and oid not in seen_ids:
                     combined_open.append(dict(o))
                     seen_ids.add(oid)
-            bot_hist = list(self.trade_history[:50])
+            bot_hist = list(self.trade_history[:100])
+
+        # Perkaya closed_positions dengan label sumber eksekusi bot (Auto TP / Auto SL / Manual / On-Chain)
+        bot_sell_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        for t in bot_hist:
+            if t.get("mode") == "live" and str(t.get("action") or "").upper().startswith("SELL"):
+                tk = (str(t.get("event_title") or "").strip().lower(), str(t.get("bracket") or "").strip().lower())
+                if tk not in bot_sell_by_key:
+                    bot_sell_by_key[tk] = t
+
+        enriched_closed: List[Dict[str, Any]] = []
+        for c in (snap.get("closed_positions") or []):
+            cc = dict(c)
+            ck = (str(cc.get("title") or "").strip().lower(), str(cc.get("outcome") or "").strip().lower())
+            matched = bot_sell_by_key.get(ck)
+            if matched:
+                src = str(matched.get("source") or "").lower()
+                if "auto_take_profit" in src:
+                    cc["exec_source"] = "Auto TP · Gemini 4"
+                    cc["exit_type"] = "TAKE_PROFIT"
+                    cc["status"] = "TAKE PROFIT"
+                elif "manual_take_profit" in src:
+                    cc["exec_source"] = "Manual TP · Dashboard"
+                    cc["exit_type"] = "TAKE_PROFIT"
+                    cc["status"] = "TAKE PROFIT"
+                elif "auto_stop_loss" in src:
+                    cc["exec_source"] = "Auto SL Darurat · Gemini 4"
+                    cc["exit_type"] = "STOP_LOSS"
+                    cc["status"] = "STOP LOSS"
+                elif "manual_stop_loss" in src:
+                    cc["exec_source"] = "Manual SL · Dashboard"
+                    cc["exit_type"] = "STOP_LOSS"
+                    cc["status"] = "STOP LOSS"
+                if matched.get("icao") and matched.get("icao") != "-":
+                    cc["icao"] = matched.get("icao")
+            if not cc.get("exec_source"):
+                et = str(cc.get("exit_type") or "")
+                if et in ("SETTLED_WIN", "SETTLED_LOSS"):
+                    cc["exec_source"] = "Resolusi Polymarket"
+                else:
+                    cc["exec_source"] = "Polymarket CLOB"
+            enriched_closed.append(cc)
 
         out = dict(snap)
+        out["closed_positions"] = enriched_closed
         out["combined_open_orders"] = combined_open
-        out["bot_trade_history"] = bot_hist
+        out["bot_trade_history"] = bot_hist[:50]
         out["paper_balance_usd"] = round(self.paper_balance_usd, 2)
         out["mode"] = self.config.get("mode", "paper")
         return out

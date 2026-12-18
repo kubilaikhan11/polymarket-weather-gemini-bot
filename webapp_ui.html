@@ -234,7 +234,7 @@
         Open Orders <span id="badge-ord" class="tab-badge">0</span>
       </button>
       <button class="tab-btn" type="button" data-tab="tab-history" onclick="switchTab('tab-history')">
-        History <span id="badge-hist" class="tab-badge">0</span>
+        Closed &amp; History <span id="badge-hist" class="tab-badge">0</span>
       </button>
       <button class="tab-btn" type="button" data-tab="tab-logs" onclick="switchTab('tab-logs')">
         Log &amp; Diagnostik <span id="badge-logs" class="tab-badge">0</span>
@@ -438,6 +438,19 @@
           </table>
         </div>
       </section>
+
+      <section class="card">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px">
+          <div>
+            <h2 style="margin:0 0 4px">Closed Orders Terbaru (TP · SL · Selesai)</h2>
+            <div class="muted">Posisi yang baru saja keluar melalui Take Profit, Stop Loss, atau selesai resolusi. Lihat daftar penuh di tab <strong>Closed &amp; History</strong>.</div>
+          </div>
+          <button class="secondary sm" type="button" onclick="switchTab('tab-history')">Lihat Semua Closed &rarr;</button>
+        </div>
+        <div id="pos-closed-cards">
+          <div class="muted">Memuat posisi selesai terbaru...</div>
+        </div>
+      </section>
     </div>
 
     <!-- ==================== TAB 3: OPEN ORDERS ==================== -->
@@ -474,15 +487,47 @@
       </section>
     </div>
 
-    <!-- ==================== TAB 4: HISTORY ==================== -->
+    <!-- ==================== TAB 4: CLOSED ORDERS & HISTORY ==================== -->
     <div id="tab-history" class="tab-pane">
       <section class="card">
         <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px">
           <div>
-            <h2 style="margin:0 0 4px">Riwayat Transaksi &amp; Aktivitas Polymarket</h2>
-            <div class="muted">Data langsung dari Polymarket Data API v2 (pembelian, penjualan, klaim menang/redeem, deposit, rebate).</div>
+            <h2 style="margin:0 0 4px">Closed Orders &amp; Posisi Selesai (TP · SL · Settled)</h2>
+            <div class="muted">Seluruh posisi yang sudah selesai melalui Take Profit, Stop Loss, maupun resolusi market Polymarket lengkap dengan modal masuk, harga keluar, dan Realized PnL.</div>
           </div>
-          <button class="secondary" type="button" onclick="loadPortfolio(true)">Refresh History</button>
+          <button class="secondary" type="button" onclick="loadPortfolio(true)">Refresh Closed &amp; History</button>
+        </div>
+
+        <div class="grid4" style="margin-bottom:14px">
+          <div class="mini">
+            <div class="muted">Total Closed Orders</div>
+            <div id="closed-sum-cnt" class="stat-val mono">-</div>
+          </div>
+          <div class="mini">
+            <div class="muted">Win Rate (Closed)</div>
+            <div id="closed-sum-wr" class="stat-val mono ok">-</div>
+          </div>
+          <div class="mini">
+            <div class="muted">Total Modal &rarr; Hasil Cair</div>
+            <div id="closed-sum-flow" class="stat-val mono" style="font-size:15px">-</div>
+          </div>
+          <div class="mini">
+            <div class="muted">Total Realized PnL</div>
+            <div id="closed-sum-pnl" class="stat-val mono">-</div>
+          </div>
+        </div>
+
+        <div id="closed-cards-container">
+          <div class="muted">Memuat daftar posisi selesai (TP / SL / Settled)...</div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px">
+          <div>
+            <h2 style="margin:0 0 4px">Log Aktivitas Transaksi Mentah (Polymarket Data API v2)</h2>
+            <div class="muted">Rincian tiap eksekusi BUY, SELL, REDEEM, DEPOSIT, dan WITHDRAWAL beserta bukti transaksi on-chain Polygonscan.</div>
+          </div>
         </div>
         <div class="table-wrap">
           <table>
@@ -499,28 +544,6 @@
             </thead>
             <tbody id="history-act-body">
               <tr><td colspan="7" class="muted">Memuat riwayat transaksi...</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <section class="card">
-        <h2>Posisi Selesai (Closed / Realized PnL) &amp; Riwayat Order Bot</h2>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Market &amp; Outcome</th>
-                <th class="num">Status</th>
-                <th class="num">Shares</th>
-                <th class="num">Avg Beli</th>
-                <th class="num">Modal ($)</th>
-                <th class="num">Realized PnL</th>
-                <th class="num">Waktu Entry</th>
-              </tr>
-            </thead>
-            <tbody id="history-closed-body">
-              <tr><td colspan="7" class="muted">Belum ada posisi selesai (closed).</td></tr>
             </tbody>
           </table>
         </div>
@@ -1393,24 +1416,88 @@
         }).join("");
       }
 
-      // Tabel Tab 4b: Posisi Selesai (Closed / Realized PnL)
-      const closedBody = document.getElementById("history-closed-body");
+      // KPI Ringkasan Closed Orders (TP / SL / Selesai)
+      const cCntEl = document.getElementById("closed-sum-cnt");
+      if (cCntEl) {
+        cCntEl.textContent = `${closed.length} posisi`;
+        document.getElementById("closed-sum-wr").textContent = closed.length
+          ? `${fmt(pnl.win_rate_pct, 1)}% (${pnl.win_count || 0}W / ${pnl.loss_count || 0}L)`
+          : "-";
+        document.getElementById("closed-sum-flow").textContent =
+          `$${fmt(pnl.closed_cost_usd || 0, 2)} → $${fmt(pnl.closed_proceeds_usd || 0, 2)}`;
+        const cPnlEl = document.getElementById("closed-sum-pnl");
+        cPnlEl.textContent = fmtSignedUsd(pnl.realized_pnl_usd || 0, 2);
+        cPnlEl.className = `stat-val mono ${pnlCls(pnl.realized_pnl_usd || 0)}`;
+      }
+
+      // Render Detail Cards untuk Closed Orders (TP / SL / Selesai)
+      const buildClosedCardHtml = (c) => {
+        const et = String(c.exit_type || "").toUpperCase();
+        const isWin = Number(c.realized_pnl_usd || 0) >= 0;
+        const borderCol = et === "STOP_LOSS" || !isWin ? "var(--error)" : "var(--ok)";
+        const stCls = et === "STOP_LOSS" || !isWin ? "err" : "ok";
+        const pnlC = pnlCls(c.realized_pnl_usd);
+        const roiTxt = c.roi_pct != null ? `${Number(c.roi_pct) >= 0 ? "+" : ""}${fmt(c.roi_pct, 2)}%` : "-";
+        const srcBadge = c.exec_source ? `<span class="badge mono">${escHtml(c.exec_source)}</span>` : "";
+        const txBtn = c.tx_url
+          ? `<a class="btn-link" href="${escHtml(c.tx_url)}" target="_blank" rel="noopener">Tx On-Chain &rarr;</a>`
+          : "";
+        const mktBtn = c.url
+          ? `<a class="btn-link" href="${escHtml(c.url)}" target="_blank" rel="noopener">Polymarket &rarr;</a>`
+          : "";
+        const tradeCounts = (c.buy_count || c.sell_count)
+          ? ` · ${c.buy_count || 0}&times; Beli · ${c.sell_count || 0}&times; Jual/Klaim`
+          : "";
+        return `
+          <div class="card" style="background:var(--bg);margin-bottom:12px;border-left:4px solid ${borderCol}">
+            <div class="pick-head">
+              <div>
+                <span class="badge ${stCls}">${escHtml(c.status || "CLOSED")}</span>
+                <span class="badge mono">Outcome: ${escHtml(c.outcome || "-")}</span>
+                ${srcBadge}
+                ${c.icao && c.icao !== "-" ? `<span class="badge mono">${escHtml(c.icao)}</span>` : ""}
+                <h2 style="margin-top:6px;font-size:15px">${escHtml(c.title || "-")}</h2>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                ${txBtn}
+                ${mktBtn}
+              </div>
+            </div>
+            <div class="pick-metrics">
+              <div class="mini">
+                <div class="muted">Ukuran &amp; Harga Masuk (Avg Beli)</div>
+                <div class="stat-val mono" style="font-size:16px">${fmt(c.total_size, 2)} sh @ $${fmt(c.avg_price, 3)}</div>
+              </div>
+              <div class="mini">
+                <div class="muted">Harga Keluar (TP / SL / Settle)</div>
+                <div class="stat-val mono" style="font-size:16px">$${fmt(c.exit_price != null ? c.exit_price : c.current_price, 3)}</div>
+              </div>
+              <div class="mini">
+                <div class="muted">Modal &rarr; Hasil Cair (pUSD)</div>
+                <div class="stat-val mono" style="font-size:16px">$${fmt(c.cost_usd, 2)} &rarr; $${fmt(c.proceeds_usd != null ? c.proceeds_usd : (Number(c.cost_usd || 0) + Number(c.realized_pnl_usd || 0)), 2)}</div>
+              </div>
+              <div class="mini">
+                <div class="muted">Realized PnL &amp; ROI</div>
+                <div class="stat-val mono ${pnlC}" style="font-size:17px">${fmtSignedUsd(c.realized_pnl_usd, 2)} <span style="font-size:12.5px">(${roiTxt})</span></div>
+              </div>
+            </div>
+            <div class="muted mono" style="font-size:12px">
+              Entry: ${escHtml(c.entry_at_wib || "-")} &rarr; Selesai/Closed: ${escHtml(c.closed_at_wib || "-")}${tradeCounts}
+            </div>
+          </div>
+        `;
+      };
+
+      const closedBox = document.getElementById("closed-cards-container");
+      const posClosedBox = document.getElementById("pos-closed-cards");
       if (!closed.length) {
-        closedBody.innerHTML = `<tr><td colspan="7" class="muted">Belum ada posisi yang selesai (closed / settled). Setelah market weather selesai resolusi, Realized PnL akan tampil di sini.</td></tr>`;
+        const emptyHtml = `<div class="muted" style="font-size:13px">Belum ada posisi yang selesai (TP, SL, atau resolusi market). Begitu ada posisi yang berhasil Take Profit, Stop Loss, atau selesai resolusi, kartu detailnya otomatis masuk ke sini.</div>`;
+        if (closedBox) closedBox.innerHTML = emptyHtml;
+        if (posClosedBox) posClosedBox.innerHTML = emptyHtml;
       } else {
-        closedBody.innerHTML = closed.map((c) => {
-          const cls = pnlCls(c.realized_pnl_usd);
-          return `
-          <tr>
-            <td><strong>${c.title}</strong><div class="muted">Outcome: ${c.outcome}</div></td>
-            <td class="num"><span class="badge">${c.status}</span></td>
-            <td class="num mono">${fmt(c.total_size, 2)}</td>
-            <td class="num mono">$${fmt(c.avg_price, 3)}</td>
-            <td class="num mono">$${fmt(c.cost_usd, 2)}</td>
-            <td class="num mono ${cls}"><strong>${fmtSignedUsd(c.realized_pnl_usd, 2)}</strong></td>
-            <td class="num mono">${c.entry_at_wib}</td>
-          </tr>`;
-        }).join("");
+        const allCardsHtml = closed.map(buildClosedCardHtml).join("");
+        if (closedBox) closedBox.innerHTML = allCardsHtml;
+        if (posClosedBox) posClosedBox.innerHTML = closed.slice(0, 6).map(buildClosedCardHtml).join("");
       }
     }
 
