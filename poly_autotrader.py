@@ -28,6 +28,8 @@ import math
 import os
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -416,6 +418,10 @@ class LivePolymarketClient:
                         tp_raw = getattr(a, "type", "ACTIVITY")
                         tp_str = str(getattr(tp_raw, "value", tp_raw)).upper()
                         ts_obj = getattr(a, "timestamp", None)
+                        ts_utc = (
+                            ts_obj.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                            if hasattr(ts_obj, "astimezone") else ""
+                        )
                         ts_wib = (
                             (ts_obj.astimezone(dt.timezone.utc) + dt.timedelta(hours=7)).strftime("%Y-%m-%d %H:%M:%S WIB")
                             if hasattr(ts_obj, "astimezone") else "-"
@@ -430,6 +436,7 @@ class LivePolymarketClient:
                             "shares": round(float(getattr(a, "shares", 0) or 0), 4),
                             "price": round(float(getattr(a, "price", 0) or 0), 4),
                             "amount_usd": round(float(getattr(a, "amount", 0) or 0), 4),
+                            "ts_utc": ts_utc,
                             "ts_wib": ts_wib,
                             "url": f"https://polymarket.com/event/{ev_slug}" if ev_slug else "",
                             "tx_hash": txh,
@@ -638,6 +645,144 @@ class LivePolymarketClient:
                 return False, f"Gagal cancel_all: {str(exc)[:140]}"
 
 
+class _GcsStateStore:
+    """
+    Penyimpanan permanen state & audit log ke Google Cloud Storage via JSON REST API murni
+    (Python stdlib + Cloud Run Metadata Server token — 0 dependensi tambahan).
+    """
+
+    def __init__(self) -> None:
+        self.bucket: str = os.environ.get("BOT_STATE_GCS_BUCKET", "").strip()
+        self.object_name: str = os.environ.get("BOT_STATE_GCS_OBJECT", "bot_state.json").strip() or "bot_state.json"
+        self.enabled: bool = bool(self.bucket)
+        self.loaded_from_gcs: bool = False
+        self.last_sync_wib: Optional[str] = None
+        self.last_error: Optional[str] = None
+
+        self._tok_lock = threading.Lock()
+        self._access_token: Optional[str] = None
+        self._token_expiry: float = 0.0
+
+        self._up_lock = threading.Lock()
+        self._pending_bytes: Optional[bytes] = None
+        self._uploader_running: bool = False
+
+    def _get_access_token(self) -> Optional[str]:
+        with self._tok_lock:
+            now = time.time()
+            if self._access_token and now < (self._token_expiry - 60.0):
+                return self._access_token
+            # 1. Coba token dari env (berguna saat pengujian lokal eksplisit)
+            env_tok = os.environ.get("CLOUDSDK_AUTH_ACCESS_TOKEN", "").strip()
+            if env_tok:
+                self._access_token = env_tok
+                self._token_expiry = now + 300.0
+                return env_tok
+            # 2. Metadata Server bawaan Google Cloud Run
+            try:
+                req = urllib.request.Request(
+                    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+                    headers={"Metadata-Flavor": "Google"},
+                    method="GET",
+                )
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    obj = json.loads(resp.read().decode("utf-8"))
+                tok = str(obj.get("access_token") or "")
+                exp = float(obj.get("expires_in") or 300.0)
+                if tok:
+                    self._access_token = tok
+                    self._token_expiry = now + exp
+                    return tok
+            except Exception as exc:
+                self.last_error = f"Metadata token gagal: {str(exc)[:120]}"
+            return None
+
+    def download_json(self) -> Optional[Dict[str, Any]]:
+        if not self.enabled:
+            return None
+        tok = self._get_access_token()
+        if not tok:
+            return None
+        obj_q = urllib.parse.quote(self.object_name, safe="")
+        url = f"https://storage.googleapis.com/storage/v1/b/{self.bucket}/o/{obj_q}?alt=media"
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}"}, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw = resp.read().decode("utf-8")
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                self.loaded_from_gcs = True
+                self.last_sync_wib = _wib_now_str()
+                self.last_error = None
+                return parsed
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                self.last_error = None  # Boot pertama: file belum ada di bucket
+            else:
+                self.last_error = f"GCS download HTTP {exc.code}"
+        except Exception as exc:
+            self.last_error = f"GCS download error: {str(exc)[:120]}"
+        return None
+
+    def upload_sync(self, raw_bytes: bytes) -> bool:
+        if not self.enabled:
+            return False
+        tok = self._get_access_token()
+        if not tok:
+            return False
+        obj_q = urllib.parse.quote(self.object_name, safe="")
+        url = f"https://storage.googleapis.com/upload/storage/v1/b/{self.bucket}/o?uploadType=media&name={obj_q}"
+        req = urllib.request.Request(
+            url,
+            data=raw_bytes,
+            headers={
+                "Authorization": f"Bearer {tok}",
+                "Content-Type": "application/json; charset=utf-8",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                resp.read()
+            self.last_sync_wib = _wib_now_str()
+            self.last_error = None
+            return True
+        except Exception as exc:
+            self.last_error = f"GCS upload error: {str(exc)[:120]}"
+            return False
+
+    def upload_async(self, raw_bytes: bytes) -> None:
+        if not self.enabled:
+            return
+        with self._up_lock:
+            self._pending_bytes = raw_bytes
+            if self._uploader_running:
+                return
+            self._uploader_running = True
+        t = threading.Thread(target=self._flush_loop, name="gcs-state-sync", daemon=True)
+        t.start()
+
+    def _flush_loop(self) -> None:
+        while True:
+            with self._up_lock:
+                payload = self._pending_bytes
+                self._pending_bytes = None
+                if payload is None:
+                    self._uploader_running = False
+                    return
+            self.upload_sync(payload)
+
+    def status(self) -> Dict[str, Any]:
+        return {
+            "gcs_enabled": self.enabled,
+            "bucket": self.bucket or None,
+            "object": self.object_name if self.enabled else None,
+            "loaded_from_gcs": self.loaded_from_gcs,
+            "last_sync_wib": self.last_sync_wib,
+            "last_error": self.last_error,
+        }
+
+
 class WeatherAutoTrader:
     """
     Mesin Auto-Trader Cuaca 24/7 (Thread-Safe) dengan kontrol manual dari dashboard web.
@@ -655,6 +800,7 @@ class WeatherAutoTrader:
         self._thread: Optional[threading.Thread] = None
         self._on_scan_complete = on_scan_complete
         self.state_file = state_file
+        self._gcs_store = _GcsStateStore()
 
         # Konfigurasi default aman
         env_mode = os.environ.get("BOT_DEFAULT_MODE", "paper").strip().lower()
@@ -782,60 +928,203 @@ class WeatherAutoTrader:
         with self._lock:
             payload = {
                 "saved_at_utc": _utc_now_iso(),
-                "config": self.config,
+                "config": dict(self.config),
                 "paper_balance_usd": round(self.paper_balance_usd, 4),
-                "open_orders": self.open_orders,
-                "trade_history": self.trade_history[:100],
-                "purchased_keys_by_day": self.purchased_keys_by_day,
-                "purchased_tokens_by_day": self.purchased_tokens_by_day,
-                "logs": self.logs[:80],
+                "tick_count": int(self.tick_count),
+                "last_tick_utc": self.last_tick_utc,
+                "last_tick_wib": self.last_tick_wib,
+                "last_scan_summary": dict(self.last_scan_summary),
+                "open_orders": list(self.open_orders),
+                "trade_history": list(self.trade_history[:300]),
+                "purchased_keys_by_day": dict(self.purchased_keys_by_day),
+                "purchased_tokens_by_day": dict(self.purchased_tokens_by_day),
+                "position_action_cooldowns": dict(self.position_action_cooldowns),
+                "log_seq": int(self._log_seq),
+                "logs": list(self.logs[:500]),
             }
+        raw_bytes = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
         try:
             tmp = self.state_file + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
+            with open(tmp, "wb") as f:
+                f.write(raw_bytes)
             os.replace(tmp, self.state_file)
         except Exception:
             pass
+        if self._gcs_store.enabled:
+            self._gcs_store.upload_async(raw_bytes)
 
     def _load_state(self) -> None:
-        if not os.path.exists(self.state_file):
+        data: Optional[Dict[str, Any]] = None
+        if self._gcs_store.enabled:
+            remote_data = self._gcs_store.download_json()
+            if isinstance(remote_data, dict):
+                data = remote_data
+                try:
+                    tmp = self.state_file + ".tmp"
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        json.dump(data, f, ensure_ascii=False, indent=2)
+                    os.replace(tmp, self.state_file)
+                except Exception:
+                    pass
+
+        if data is None and os.path.exists(self.state_file):
+            try:
+                with open(self.state_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = None
+
+        if not isinstance(data, dict):
             return
+
         try:
-            with open(self.state_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
             if isinstance(data.get("config"), dict):
                 for k in self.config:
                     if k in data["config"]:
                         self.config[k] = data["config"][k]
             if data.get("paper_balance_usd") is not None:
                 self.paper_balance_usd = float(data["paper_balance_usd"])
+            if data.get("tick_count") is not None:
+                self.tick_count = int(data["tick_count"])
+            if data.get("last_tick_utc"):
+                self.last_tick_utc = str(data["last_tick_utc"])
+            if data.get("last_tick_wib"):
+                self.last_tick_wib = str(data["last_tick_wib"])
+            if isinstance(data.get("last_scan_summary"), dict):
+                self.last_scan_summary = data["last_scan_summary"]
             if isinstance(data.get("open_orders"), list):
                 self.open_orders = data["open_orders"]
             if isinstance(data.get("trade_history"), list):
-                self.trade_history = data["trade_history"]
+                self.trade_history = data["trade_history"][:300]
             if isinstance(data.get("purchased_keys_by_day"), dict):
                 self.purchased_keys_by_day = data["purchased_keys_by_day"]
             if isinstance(data.get("purchased_tokens_by_day"), dict):
                 self.purchased_tokens_by_day = data["purchased_tokens_by_day"]
+            if isinstance(data.get("position_action_cooldowns"), dict):
+                self.position_action_cooldowns = {
+                    str(k): float(v) for k, v in data["position_action_cooldowns"].items()
+                }
             if isinstance(data.get("logs"), list):
-                self.logs = data["logs"]
+                self.logs = data["logs"][:500]
+                max_id = max((int(x.get("id") or 0) for x in self.logs), default=0)
+                self._log_seq = max(int(data.get("log_seq") or 0), max_id)
+                # Pulihkan juga audit_log_file lokal dari riwayat log yang tersimpan
+                try:
+                    with open(self.audit_log_file, "w", encoding="utf-8") as f:
+                        for entry in reversed(self.logs):
+                            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                except Exception:
+                    pass
         except Exception:
             pass
+
+    def _backfill_live_trade_history(self) -> int:
+        """
+        Sinkronisasi otomatis transaksi LIVE dari Polymarket Data API v2 ke `trade_history` lokal
+        agar transaksi yang sudah tereksekusi tetap terlihat di dashboard & tersimpan di GCS.
+        """
+        port = getattr(self, "_portfolio_cache", None) or {}
+        acts = port.get("activities") or []
+        added = 0
+        with self._lock:
+            existing_txs = {str(t.get("tx_hash") or "") for t in self.trade_history if t.get("tx_hash")}
+            existing_sigs = {
+                (
+                    str(t.get("day_utc") or ""),
+                    str(t.get("event_title") or "").strip().lower(),
+                    str(t.get("bracket") or "").strip().lower(),
+                    round(float(t.get("cost_usd") or 0.0), 1),
+                )
+                for t in self.trade_history
+                if t.get("mode") == "live"
+            }
+            new_rows: List[Dict[str, Any]] = []
+            for a in acts:
+                if str(a.get("type") or "").upper() != "TRADE":
+                    continue
+                txh = str(a.get("tx_hash") or "")
+                ts_utc = str(a.get("ts_utc") or "")
+                day_utc = ts_utc[:10] if len(ts_utc) >= 10 else _today_utc()
+                title = str(a.get("title") or "Polymarket Trade")
+                outcome = str(a.get("outcome") or "-")
+                side = str(a.get("side") or "BUY").upper()
+                amt = round(float(a.get("amount_usd") or 0.0), 2)
+                sh = round(float(a.get("shares") or 0.0), 2)
+                px = round(float(a.get("price") or 0.0), 4)
+                sig = (day_utc, title.strip().lower(), outcome.strip().lower(), round(amt, 1))
+                if (txh and txh in existing_txs) or sig in existing_sigs:
+                    continue
+                if txh:
+                    existing_txs.add(txh)
+                existing_sigs.add(sig)
+                action_lbl = f"BUY {outcome.upper()}" if side == "BUY" else f"SELL ({outcome.upper()})"
+                est_prof = round(sh * (1.0 - px), 2) if (side == "BUY" and 0.0 < px < 1.0) else 0.0
+                new_rows.append({
+                    "order_id": f"poly-{txh[:12]}" if txh else f"poly-{int(time.time() * 1000)}-{added}",
+                    "tx_hash": txh,
+                    "mode": "live",
+                    "source": "polymarket_sync",
+                    "order_style": "limit_instant",
+                    "post_only": False,
+                    "day_utc": day_utc,
+                    "created_ts": time.time(),
+                    "created_at_wib": a.get("ts_wib") or _wib_now_str(),
+                    "filled_at_wib": a.get("ts_wib") or _wib_now_str(),
+                    "event_title": title,
+                    "url": a.get("url") or "",
+                    "icao": "-",
+                    "bracket": outcome,
+                    "action": action_lbl,
+                    "price": px,
+                    "shares": sh,
+                    "cost_usd": amt,
+                    "est_profit_usd": est_prof,
+                    "status": "FILLED",
+                })
+                added += 1
+            if new_rows:
+                self.trade_history = (new_rows + self.trade_history)[:300]
+        if added > 0:
+            self._log(
+                "INFO",
+                f"Backfill otomatis {added} transaksi LIVE dari Polymarket Data API v2 ke riwayat permanen bot.",
+                category="WALLET",
+            )
+            self._save_state()
+        return added
 
     def _init_wallet_and_geo(self) -> None:
         self.geoblock = check_polymarket_geoblock()
         creds = load_wallet_credentials()
         if creds["configured"]:
             ok, msg = self.live_client.connect()
-            self._log("INFO" if ok else "WARN", msg)
+            self._log("INFO" if ok else "WARN", msg, category="WALLET")
             if ok:
                 self._sync_clob_anti_double_buy()
+                self.get_portfolio(force=True)
+                self._backfill_live_trade_history()
         else:
             self._log(
                 "INFO",
                 "Bot siap di mode PAPER (simulasi 24/7). Pasang secret Polymarket untuk mengaktifkan transaksi LIVE.",
+                category="SYSTEM",
             )
+
+        # Validasi keamanan jika state yang dipulihkan dari GCS berada di mode LIVE
+        if self.config.get("mode") == "live":
+            if not self.live_client.connected or self.geoblock.get("blocked"):
+                self.config["mode"] = "paper"
+                self._log(
+                    "WARN",
+                    "State sebelumnya di mode LIVE diturunkan ke PAPER karena wallet belum siap atau IP geo-blocked.",
+                    category="SYSTEM",
+                )
+            else:
+                self._log(
+                    "INFO",
+                    f"State permanen dipulihkan (Mode LIVE dipertahankan · Siklus #{self.tick_count} · {len(self.trade_history)} riwayat transaksi · {len(self.logs)} log).",
+                    category="SYSTEM",
+                )
 
     def _sync_clob_anti_double_buy(self) -> None:
         """
@@ -946,33 +1235,53 @@ class WeatherAutoTrader:
     def _current_open_exposure_usd(self) -> float:
         mode = self.config.get("mode", "paper")
         today = _today_utc()
-        total = 0.0
+        local_total = 0.0
         with self._lock:
             for o in self.open_orders:
                 if o.get("mode") == mode and o.get("status") == "OPEN":
                     act_u = str(o.get("action") or "").upper()
                     if not act_u.startswith("SELL"):
-                        total += float(o.get("cost_usd") or 0.0)
+                        local_total += float(o.get("cost_usd") or 0.0)
             for t in self.trade_history:
                 if t.get("mode") == mode and t.get("day_utc") == today and t.get("status") == "FILLED":
                     act_u = str(t.get("action") or "").upper()
                     if act_u.startswith("SELL"):
-                        total -= float(t.get("cost_usd") or 0.0)
+                        local_total -= float(t.get("cost_usd") or 0.0)
                     else:
-                        total += float(t.get("cost_usd") or 0.0)
-        return round(max(0.0, total), 2)
+                        local_total += float(t.get("cost_usd") or 0.0)
+        local_total = max(0.0, local_total)
+        if mode == "live":
+            port = getattr(self, "_portfolio_cache", None) or {}
+            live_active_cost = float((port.get("pnl_summary") or {}).get("active_cost_usd") or 0.0)
+            live_open_buy = sum(
+                float(o.get("remaining_usd") or 0.0)
+                for o in (port.get("clob_open_orders") or [])
+                if str(o.get("side") or "").upper() == "BUY"
+            )
+            return round(max(local_total, live_active_cost + live_open_buy), 2)
+        return round(local_total, 2)
 
     def _today_trade_count(self) -> int:
         mode = self.config.get("mode", "paper")
         today = _today_utc()
         with self._lock:
-            return sum(
+            local_cnt = sum(
                 1 for t in self.trade_history
                 if t.get("mode") == mode
                 and t.get("day_utc") == today
                 and t.get("status") in ("FILLED", "OPEN")
                 and not str(t.get("action") or "").upper().startswith("SELL")
             )
+        if mode == "live":
+            port = getattr(self, "_portfolio_cache", None) or {}
+            live_cnt = sum(
+                1 for a in (port.get("activities") or [])
+                if str(a.get("type") or "").upper() == "TRADE"
+                and str(a.get("side") or "").upper() == "BUY"
+                and str(a.get("ts_utc") or "").startswith(today)
+            )
+            return max(local_cnt, live_cnt)
+        return local_cnt
 
     def _is_already_bought(self, order_key: str, token_id: str) -> bool:
         today = _today_utc()
@@ -2028,6 +2337,7 @@ class WeatherAutoTrader:
         if ok:
             self._sync_clob_anti_double_buy()
             self.get_portfolio(force=True)
+            self._backfill_live_trade_history()
             pv_txt = f" (+ posisi ${self.live_client.portfolio_value:.2f})" if self.live_client.portfolio_value else ""
             self._log("INFO", f"Sync wallet berhasil: saldo ${self.live_client.usdc_balance or 0:.2f} pUSD{pv_txt}")
         else:
@@ -2076,6 +2386,7 @@ class WeatherAutoTrader:
                     "last_balance_sync_utc": self.live_client.last_balance_sync_utc,
                     "last_error": self.live_client.last_error,
                 },
+                "persistence": self._gcs_store.status(),
                 "pnl_summary": pnl_sum,
                 "geoblock": dict(self.geoblock),
                 "paper_balance_usd": round(self.paper_balance_usd, 2),

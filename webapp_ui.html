@@ -926,10 +926,14 @@
       pGeo.textContent = `GEO: ${g.country || "?"}${g.blocked ? " (BLOCKED)" : " (OK)"}`;
       pGeo.className = "pill " + (g.blocked ? "live" : "ok-pill");
 
+      const pStore = st.persistence || {};
+      const gcsTxt = pStore.gcs_enabled
+        ? (pStore.last_error ? ` · GCS Warn: ${pStore.last_error}` : ` · State Permanen GCS${pStore.last_sync_wib ? " (" + pStore.last_sync_wib.slice(11, 19) + ")" : " Aktif"}`)
+        : "";
       document.getElementById("bot-subline").textContent =
         w.last_error
           ? `Catatan Wallet: ${w.last_error}`
-          : `Server 24/7 berjalan independen meski browser ditutup · Terakhir tick: ${st.last_tick_wib || "menunggu boot..."}`;
+          : `Server 24/7 berjalan independen · Terakhir tick: ${st.last_tick_wib || "menunggu boot..."}${gcsTxt}`;
 
       const pvTxt = (w.portfolio_value != null && Number(w.portfolio_value) > 0) ? ` · Posisi $${fmt(w.portfolio_value, 2)}` : "";
       const isComp = cfg.auto_compounding !== false;
