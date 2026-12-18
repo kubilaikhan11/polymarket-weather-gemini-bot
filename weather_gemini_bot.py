@@ -532,7 +532,7 @@ def collect_weather_intelligence(max_events: int = 40, budget_usd: float = 100.0
     token_ids: List[str] = []
     for x in items:
         for m in x["open_markets"]:
-            cids = parse_json_list(m.get("clobTokenIds"))
+            cids = parse_json_list(m.get("positionIds") if (m.get("version") == "v2" and m.get("positionIds")) else m.get("clobTokenIds"))
             if len(cids) == 2:
                 ba = float(m.get("bestAsk") or 0.0)
                 bb = float(m.get("bestBid") or 0.0)
@@ -761,7 +761,7 @@ def collect_weather_intelligence(max_events: int = 40, budget_usd: float = 100.0
             lo, hi = parse_bracket(label)
             if lo is None or hi is None:
                 continue
-            cids = parse_json_list(m.get("clobTokenIds"))
+            cids = parse_json_list(m.get("positionIds") if (m.get("version") == "v2" and m.get("positionIds")) else m.get("clobTokenIds"))
             if len(cids) != 2:
                 continue
             by = books.get(str(cids[0]))

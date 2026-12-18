@@ -161,7 +161,10 @@ def load_wallet_credentials() -> Dict[str, Any]:
 
 
 class LivePolymarketClient:
-    """Wrapper aman untuk SDK resmi `py-clob-client` (mendukung Magic Proxy tipe 1, Safe tipe 2, EOA tipe 0)."""
+    """
+    Wrapper aman untuk SDK resmi Polymarket 2026 (`polymarket-client` / `polymarket.SecureClient`).
+    Mendukung otomatis collateral pUSD, CLOB V2, Protocol V2 (ExchangeV3), Magic Proxy, Safe, dan EOA.
+    """
 
     def __init__(self) -> None:
         self.client: Any = None
@@ -171,16 +174,10 @@ class LivePolymarketClient:
         self.funder_masked: str = "-"
         self.signer_masked: str = "-"
         self.usdc_balance: Optional[float] = None
+        self.portfolio_value: Optional[float] = None
         self.usdc_allowance: Optional[float] = None
         self.last_balance_sync_utc: Optional[str] = None
         self._lock = threading.Lock()
-        self._OrderArgs: Any = None
-        self._OrderType: Any = None
-        self._PartialOpts: Any = None
-        self._BUY: Any = None
-        self._SELL: Any = None
-        self._AssetType: Any = None
-        self._BalanceAllowanceParams: Any = None
 
     def connect(self) -> Tuple[bool, str]:
         with self._lock:
@@ -198,78 +195,63 @@ class LivePolymarketClient:
                 return False, self.last_error
 
             try:
-                from py_clob_client.client import ClobClient
-                from py_clob_client.clob_types import (
-                    AssetType,
-                    BalanceAllowanceParams,
-                    OrderArgs,
-                    OrderType,
-                    PartialCreateOrderOptions,
-                )
-                from py_clob_client.order_builder.constants import BUY, SELL
+                from eth_account import Account
+                from polymarket import SecureClient
             except ImportError as exc:
                 self.connected = False
-                self.last_error = f"SDK py-clob-client belum terpasang: {exc}"
+                self.last_error = f"SDK resmi polymarket-client belum terpasang: {exc}"
                 return False, self.last_error
 
             try:
-                self._OrderArgs = OrderArgs
-                self._OrderType = OrderType
-                self._PartialOpts = PartialCreateOrderOptions
-                self._BUY = BUY
-                self._SELL = SELL
-                self._AssetType = AssetType
-                self._BalanceAllowanceParams = BalanceAllowanceParams
+                if self.client is not None:
+                    try:
+                        self.client.close()
+                    except Exception:
+                        pass
+                    self.client = None
 
                 funder = creds_cfg["funder_address"] or None
-                client = ClobClient(
-                    host=CLOB_HOST,
-                    key=creds_cfg["private_key"],
-                    chain_id=CHAIN_ID,
-                    signature_type=self.signature_type,
-                    funder=funder,
+                signer_addr = Account.from_key(creds_cfg["private_key"]).address
+                self.signer_masked = _mask_addr(signer_addr)
+
+                client = SecureClient.create(
+                    private_key=creds_cfg["private_key"],
+                    wallet=funder,
                 )
-                api_creds = client.create_or_derive_api_creds()
-                client.set_api_creds(api_creds)
                 self.client = client
                 self.connected = True
                 self.last_error = ""
-                try:
-                    signer_addr = client.get_address() or ""
-                    self.signer_masked = _mask_addr(signer_addr)
-                except Exception:
-                    self.signer_masked = "-"
-                self._refresh_balance_unlocked()
-                return True, f"Terhubung ke Polymarket CLOB (Tipe {self.signature_type}, Funder {self.funder_masked})"
+                bal, _ = self._refresh_balance_unlocked()
+                bal_txt = f"${bal:.2f} pUSD" if bal is not None else "-"
+                return True, f"Terhubung ke Polymarket V2 (Funder {self.funder_masked}, Saldo {bal_txt})"
             except Exception as exc:
                 self.connected = False
                 self.client = None
-                self.last_error = f"Gagal koneksi CLOB: {str(exc)[:180]}"
+                self.last_error = f"Gagal koneksi Polymarket V2: {str(exc)[:180]}"
                 return False, self.last_error
 
     def _refresh_balance_unlocked(self) -> Tuple[Optional[float], Optional[float]]:
         if not self.connected or self.client is None:
             return None, None
         try:
-            params = self._BalanceAllowanceParams(
-                asset_type=self._AssetType.COLLATERAL,
-                signature_type=self.signature_type,
-            )
-            res = self.client.get_balance_allowance(params)
-            if isinstance(res, dict):
-                bal = _parse_usdc_amount(res.get("balance"))
-                allow_raw = res.get("allowance")
-                if allow_raw is None and isinstance(res.get("allowances"), dict) and res["allowances"]:
-                    allow_vals = [_parse_usdc_amount(v) for v in res["allowances"].values()]
-                    allow = max(allow_vals) if allow_vals else 0.0
-                else:
-                    allow = _parse_usdc_amount(allow_raw)
-                self.usdc_balance = bal
-                self.usdc_allowance = allow
-                self.last_balance_sync_utc = _utc_now_iso()
-                return bal, allow
+            ba = self.client.get_balance_allowance(asset_type="COLLATERAL")
+            bal = round(float(ba.balance) / 1e6, 4) if getattr(ba, "balance", None) is not None else 0.0
+            allowances = getattr(ba, "allowances", None) or {}
+            if isinstance(allowances, dict) and allowances:
+                allow = max(round(float(v) / 1e6, 2) for v in allowances.values())
+            else:
+                allow = 0.0
+            self.usdc_balance = bal
+            self.usdc_allowance = allow
+            try:
+                pv = self.client.get_portfolio_value()
+                self.portfolio_value = round(float(pv.value), 4) if getattr(pv, "value", None) is not None else 0.0
+            except Exception:
+                pass
+            self.last_balance_sync_utc = _utc_now_iso()
+            return bal, allow
         except Exception as exc:
-            self.last_error = f"Gagal baca saldo USDC.e: {str(exc)[:150]}"
+            self.last_error = f"Gagal baca saldo pUSD: {str(exc)[:150]}"
         return self.usdc_balance, self.usdc_allowance
 
     def refresh_balance(self) -> Tuple[Optional[float], Optional[float]]:
@@ -281,8 +263,21 @@ class LivePolymarketClient:
             if not self.connected or self.client is None:
                 return []
             try:
-                orders = self.client.get_orders()
-                return list(orders or [])
+                out: List[Dict[str, Any]] = []
+                for page in self.client.list_open_orders():
+                    for o in (getattr(page, "items", None) or ()):
+                        out.append({
+                            "id": str(getattr(o, "id", "")),
+                            "asset_id": str(getattr(o, "asset_id", "")),
+                            "status": str(getattr(o, "status", "LIVE")).upper(),
+                            "side": str(getattr(o, "side", "")),
+                            "price": float(getattr(o, "price", 0)),
+                            "original_size": float(getattr(o, "original_size", 0)),
+                            "size_matched": float(getattr(o, "size_matched", 0)),
+                        })
+                    if len(out) >= 100:
+                        break
+                return out
             except Exception as exc:
                 self.last_error = f"Gagal tarik open orders: {str(exc)[:150]}"
                 return []
@@ -292,8 +287,22 @@ class LivePolymarketClient:
             if not self.connected or self.client is None:
                 return []
             try:
-                trades = self.client.get_trades()
-                return list(trades or [])
+                out: List[Dict[str, Any]] = []
+                for page in self.client.list_account_trades():
+                    for t in (getattr(page, "items", None) or ()):
+                        mt = getattr(t, "matched_at", None)
+                        ts_val = mt.timestamp() if hasattr(mt, "timestamp") else None
+                        out.append({
+                            "id": str(getattr(t, "id", "")),
+                            "asset_id": str(getattr(t, "asset_id", "")),
+                            "timestamp": ts_val,
+                            "price": float(getattr(t, "price", 0)),
+                            "size": float(getattr(t, "size", 0)),
+                            "status": str(getattr(t, "status", "")),
+                        })
+                    if len(out) >= 50:
+                        break
+                return out
             except Exception as exc:
                 self.last_error = f"Gagal tarik trades: {str(exc)[:150]}"
                 return []
@@ -308,31 +317,28 @@ class LivePolymarketClient:
     ) -> Dict[str, Any]:
         with self._lock:
             if not self.connected or self.client is None:
-                raise RuntimeError("Polymarket CLOB belum terhubung.")
-            order_args = self._OrderArgs(
-                token_id=str(token_id),
+                raise RuntimeError("Polymarket V2 client belum terhubung.")
+            resp = self.client.place_limit_order(
+                asset_id=str(token_id),
                 price=float(price),
                 size=float(size),
-                side=self._BUY,
+                side="BUY",
+                post_only=bool(post_only),
             )
-            opts = self._PartialOpts(neg_risk=bool(neg_risk))
-            signed = self.client.create_order(order_args, options=opts)
-            resp = self.client.post_order(signed, self._OrderType.GTC, post_only=bool(post_only))
-            if isinstance(resp, dict):
-                oid = str(resp.get("orderID") or resp.get("id") or "")
-                status = str(resp.get("status") or "OPEN").upper()
-                err_msg = str(resp.get("errorMsg") or resp.get("error") or "")
-                if err_msg and not oid:
-                    raise RuntimeError(f"Order ditolak CLOB: {err_msg}")
-                return {"order_id": oid or f"clob-{int(time.time())}", "status": status, "raw": resp}
-            return {"order_id": str(resp), "status": "OPEN", "raw": resp}
+            if not getattr(resp, "ok", False):
+                code = getattr(resp, "code", "unknown")
+                msg = getattr(resp, "message", str(resp))
+                raise RuntimeError(f"Order ditolak CLOB ({code}): {msg}")
+            oid = str(getattr(resp, "order_id", "") or f"clob-{int(time.time())}")
+            status = str(getattr(resp, "status", "live")).upper()
+            return {"order_id": oid, "status": status, "raw": str(resp)}
 
     def cancel_order(self, order_id: str) -> Tuple[bool, str]:
         with self._lock:
             if not self.connected or self.client is None:
-                return False, "CLOB belum terhubung"
+                return False, "Polymarket client belum terhubung"
             try:
-                self.client.cancel(str(order_id))
+                self.client.cancel_order(order_id=str(order_id))
                 return True, f"Order {order_id} dibatalkan di Polymarket CLOB"
             except Exception as exc:
                 return False, f"Gagal cancel {order_id}: {str(exc)[:140]}"
@@ -340,7 +346,7 @@ class LivePolymarketClient:
     def cancel_all(self) -> Tuple[bool, str]:
         with self._lock:
             if not self.connected or self.client is None:
-                return False, "CLOB belum terhubung"
+                return False, "Polymarket client belum terhubung"
             try:
                 self.client.cancel_all()
                 return True, "Semua open order dibatalkan di Polymarket CLOB"
@@ -1076,7 +1082,8 @@ class WeatherAutoTrader:
         ok, msg = self.live_client.connect()
         if ok:
             self._sync_clob_anti_double_buy()
-            self._log("INFO", f"Sync wallet berhasil: saldo USDC.e ${self.live_client.usdc_balance or 0:.2f}")
+            pv_txt = f" (+ posisi ${self.live_client.portfolio_value:.2f})" if self.live_client.portfolio_value else ""
+            self._log("INFO", f"Sync wallet berhasil: saldo ${self.live_client.usdc_balance or 0:.2f} pUSD{pv_txt}")
         else:
             self._log("WARN", msg)
         return ok, msg
@@ -1102,6 +1109,7 @@ class WeatherAutoTrader:
                     "funder_masked": self.live_client.funder_masked,
                     "signer_masked": self.live_client.signer_masked,
                     "usdc_balance": self.live_client.usdc_balance,
+                    "portfolio_value": self.live_client.portfolio_value,
                     "usdc_allowance": self.live_client.usdc_allowance,
                     "last_balance_sync_utc": self.live_client.last_balance_sync_utc,
                     "last_error": self.live_client.last_error,

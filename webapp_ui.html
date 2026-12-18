@@ -625,13 +625,14 @@
           ? `Catatan Wallet: ${w.last_error}`
           : `Server 24/7 berjalan independen meski browser ditutup · Terakhir tick: ${st.last_tick_wib || "menunggu boot..."}`;
 
+      const pvTxt = (w.portfolio_value != null && Number(w.portfolio_value) > 0) ? ` · Posisi $${fmt(w.portfolio_value, 2)}` : "";
       if (isLive) {
         document.getElementById("bot-bal").textContent = w.usdc_balance != null ? `$${fmt(w.usdc_balance, 2)}` : "-";
-        document.getElementById("bot-bal-sub").textContent = `USDC.e Live (Cap Modal $${fmt(cfg.capital_usd, 0)})`;
+        document.getElementById("bot-bal-sub").textContent = `pUSD Live${pvTxt} (Cap $${fmt(cfg.capital_usd, 0)})`;
       } else {
         document.getElementById("bot-bal").textContent = `$${fmt(st.paper_balance_usd, 2)}`;
         document.getElementById("bot-bal-sub").textContent = w.usdc_balance != null
-          ? `Virtual Paper · Live Wallet: $${fmt(w.usdc_balance, 2)}`
+          ? `Paper · Wallet Live: $${fmt(w.usdc_balance, 2)} pUSD${pvTxt}`
           : `Saldo Virtual Simulasi (Modal $${fmt(cfg.capital_usd, 0)})`;
       }
 
