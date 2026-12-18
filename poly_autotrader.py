@@ -2110,12 +2110,13 @@ class WeatherAutoTrader:
         self,
         live_books_by_token: Dict[str, float],
         live_bids_by_token: Optional[Dict[str, float]] = None,
+        requote_allowed_tokens: Optional[Set[str]] = None,
     ) -> None:
         """
         Cek status open orders:
         - Order terisi (FILLED) -> catat di trade_history & tandai purchased.
         - Khusus Maker Sniper 0% Fee: TTL 45 menit (2700s) + AUTO RE-QUOTE jika bid kita tersalip bid lebih tinggi
-          (selama harga baru masih <= $0.965, < best_ask, dan edge >= +1.5%) agar siklus yang sama langsung antre ulang!
+          DAN token tersebut ada di `requote_allowed_tokens` (`top_picks` siklus ini) agar dijamin langsung antre ulang!
         - Order Limit Instant menggantung -> auto-cancel 15 menit (900s).
         """
         now = time.time()
@@ -2155,9 +2156,15 @@ class WeatherAutoTrader:
                 mkt_bid = float(bids_map.get(tid) or 0.0)
                 mkt_ask = float(live_books_by_token.get(tid) or 0.0)
 
-                # Cek Auto Re-Quote untuk Maker Sniper bila bid kita tersalip bid pasar yang lebih tinggi (usia >= 90 detik)
+                # Cek Auto Re-Quote untuk Maker Sniper HANYA jika token ada di top_picks siklus ini (mencegah batal sia-sia!)
                 should_requote = False
-                if is_sniper and age >= 90 and mkt_bid > (old_px + 0.0005):
+                if (
+                    is_sniper
+                    and age >= 90
+                    and requote_allowed_tokens is not None
+                    and tid in requote_allowed_tokens
+                    and mkt_bid > (old_px + 0.0005)
+                ):
                     tick = float(o.get("tick_size") or 0.01)
                     cand_px = round_to_tick(mkt_bid + tick, tick)
                     wprob = float(o.get("win_probability_pct") or 98.0)
@@ -3295,10 +3302,19 @@ class WeatherAutoTrader:
                         live_asks[str(b["no_token_id"])] = float(b.get("no_ask") or 0.0)
                         live_bids[str(b["no_token_id"])] = float(b.get("no_best_bid") or 0.0)
 
-            self._reconcile_open_orders(live_asks, live_bids)
-
             top_picks = (gemini_res or {}).get("top_picks") or []
             pos_actions = (gemini_res or {}).get("position_actions") or []
+            requote_tokens: Set[str] = (
+                {str(p.get("token_id") or "").strip() for p in top_picks if p.get("token_id")}
+                if (self.config.get("auto_enabled") and not self.config.get("kill_switch"))
+                else set()
+            )
+            self._reconcile_open_orders(
+                live_asks,
+                live_bids,
+                requote_allowed_tokens=requote_tokens,
+            )
+
             executed: List[Dict[str, Any]] = []
             skipped_reasons: List[str] = []
 
