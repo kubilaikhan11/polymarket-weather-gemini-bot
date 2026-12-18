@@ -992,6 +992,7 @@ class WeatherAutoTrader:
             "watchdog_tp_bid_threshold": max(0.95, min(0.998, float(os.environ.get("BOT_WATCHDOG_TP_BID", "0.988")))),
             "watchdog_sl_drop_cents": max(0.03, min(0.25, float(os.environ.get("BOT_WATCHDOG_SL_DROP", "0.06")))),
             "watchdog_sl_throttle_sec": max(60, min(900, int(os.environ.get("BOT_WATCHDOG_SL_THROTTLE_SEC", "180")))),
+            "smart_gemini_trigger": os.environ.get("BOT_SMART_GEMINI_TRIGGER", "false").strip().lower() in ("1", "true", "yes", "on"),  # Default OFF (mode penuh seperti sekarang); ON = hemat ~90% API
             "kill_switch": False,
         }
 
@@ -1659,7 +1660,7 @@ class WeatherAutoTrader:
                         "best_bid": round(best_bid, 4),
                         "best_ask": round(best_ask, 4),
                         "sell_pct": 100.0,
-                        "sell_shares": round(cur_size, 4),
+                        "sell_shares": math.floor(cur_size * 100.0) / 100.0,
                         "target_price": round(best_bid, 4),
                         "post_only": False,
                         "tick_size": tick_sz,
@@ -2408,9 +2409,11 @@ class WeatherAutoTrader:
                 ask_safe_liq = float(sim_bk.get("safe_total_liquidity_usd") or 0.0)
                 ask_safe_limit = float(sim_bk.get("safe_limit_price") or min(0.985, best_ask + 0.02))
 
+            smart_mode = bool(self.config.get("smart_gemini_trigger", False))
+            move_thresh = 0.03 if smart_mode else 0.015
             prof_cap_pct = round(((best_bid - avg_px) / max(0.001, 1.0 - avg_px)) * 100.0, 1) if avg_px < 0.999 else 0.0
             prev_p = self._last_pos_prices.get(aid)
-            if prev_p is None or abs(best_bid - prev_p) >= 0.015 or best_bid >= 0.985 or prof_cap_pct >= 75.0:
+            if prev_p is None or abs(best_bid - prev_p) >= move_thresh or best_bid >= 0.985 or prof_cap_pct >= 75.0:
                 price_moved = True
             new_prices[aid] = best_bid
 
@@ -2445,9 +2448,10 @@ class WeatherAutoTrader:
                 "weather_live": weather_info,
             })
 
-        # Smart Cost Saver untuk audit posisi: audit jika force, ada pergerakan >= 1.5¢ / TP siap, atau sudah >= 15 menit
+        # Smart Cost Saver untuk audit posisi: mode default >= 1.5¢ / 15m; mode Smart Pre-Trigger >= 3¢ / 30m (karena Watchdog 30d aktif)
+        audit_period_sec = 1800.0 if bool(self.config.get("smart_gemini_trigger", False)) else 900.0
         should_audit = bool(enriched_positions) and (
-            force_audit or price_moved or (now_ts - self._last_pos_audit_ts) >= 900.0
+            force_audit or price_moved or (now_ts - self._last_pos_audit_ts) >= audit_period_sec
         )
         if should_audit:
             self._last_pos_audit_ts = now_ts
@@ -2528,7 +2532,8 @@ class WeatherAutoTrader:
                     rem_s = int(90.0 - (time.time() - last_sell_ts))
                     return False, f"Anti-Double-SELL aktif untuk {title} (baru saja dijual, {rem_s}d tersisa).", None
 
-                sell_shares = round(float(act_obj.get("sell_shares") or act_obj.get("current_size") or 0.0), 2)
+                raw_sell_sz = float(act_obj.get("sell_shares") or act_obj.get("current_size") or 0.0)
+                sell_shares = math.floor(max(0.0, raw_sell_sz) * 100.0) / 100.0
                 if sell_shares < 1.0:
                     return False, f"Jumlah shares jual terlalu kecil ({sell_shares}).", None
                 raw_px = float(act_obj.get("target_price") or act_obj.get("best_bid") or 0.0)
@@ -2754,8 +2759,14 @@ class WeatherAutoTrader:
             dataset = wb.collect_weather_intelligence(max_events=max_events, budget_usd=eff_cap)
             portfolio_ctx = self.build_portfolio_context_for_gemini(dataset, force_audit=(trigger != "daemon_24x7"))
             gemini_enabled = bool(os.environ.get("GEMINI_API_KEY", "").strip())
+            use_smart_trigger = bool(self.config.get("smart_gemini_trigger", False)) and (trigger == "daemon_24x7")
             gemini_res = (
-                wb.call_gemini_analyzer(dataset, model=model, portfolio_context=portfolio_ctx)
+                wb.call_gemini_analyzer(
+                    dataset,
+                    model=model,
+                    portfolio_context=portfolio_ctx,
+                    smart_trigger=use_smart_trigger,
+                )
                 if gemini_enabled else None
             )
 
@@ -3011,16 +3022,19 @@ class WeatherAutoTrader:
                 self.config["watchdog_tp_bid_threshold"] = round(max(0.95, min(0.998, float(patch["watchdog_tp_bid_threshold"]))), 4)
             if "watchdog_sl_drop_cents" in patch:
                 self.config["watchdog_sl_drop_cents"] = round(max(0.03, min(0.25, float(patch["watchdog_sl_drop_cents"]))), 4)
+            if "smart_gemini_trigger" in patch:
+                self.config["smart_gemini_trigger"] = bool(patch["smart_gemini_trigger"])
 
             self._save_state()
             ev_lbl = "SEMUA" if self.config["max_events"] == 0 else str(self.config["max_events"])
             tx_lbl = "∞" if int(self.config.get("max_daily_trades") or 0) <= 0 else str(self.config["max_daily_trades"])
+            trig_lbl = "SMART_HEMAT" if self.config.get("smart_gemini_trigger") else "PENUH"
             eff_b = self._effective_bankroll(refresh_live=False)
             self._log(
                 "INFO",
                 f"Konfigurasi diperbarui: mode={self.config['mode'].upper()}, auto={self.config['auto_enabled']}, "
                 f"manage_pos={self.config['auto_manage_positions']}, compounding={self.config.get('auto_compounding', True)} "
-                f"(basis ${eff_b:.2f}), order={self.config['order_style']}, kota={ev_lbl}, max_tx={tx_lbl}, "
+                f"(basis ${eff_b:.2f}), trigger={trig_lbl}, order={self.config['order_style']}, kota={ev_lbl}, max_tx={tx_lbl}, "
                 f"plafon=${self.config['capital_usd']:.0f}, max_exp={self.config['max_exposure_pct']:.0f}%.",
                 category="CONFIG",
                 detail=dict(self.config),

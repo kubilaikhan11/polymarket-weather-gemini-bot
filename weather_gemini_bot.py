@@ -1722,7 +1722,7 @@ def validate_position_actions(
             verified_actions.append({
                 **base_rec,
                 "sell_pct": round(sell_pct, 0),
-                "sell_shares": round(cur_size * (sell_pct / 100.0), 4),
+                "sell_shares": math.floor(cur_size * (sell_pct / 100.0) * 100.0) / 100.0,
                 "target_price": round(tgt_px, 4),
                 "post_only": not instant_tp,
                 "est_realized_pnl_usd": round((tgt_px - avg_px) * cur_size * (sell_pct / 100.0), 2),
@@ -1745,7 +1745,7 @@ def validate_position_actions(
             verified_actions.append({
                 **base_rec,
                 "sell_pct": 100.0,
-                "sell_shares": round(cur_size, 4),
+                "sell_shares": math.floor(cur_size * 100.0) / 100.0,
                 "target_price": sl_limit,
                 "post_only": False,
                 "urgency": "HIGH",
@@ -1807,21 +1807,22 @@ def call_gemini_analyzer(
     dataset: Dict[str, Any],
     model: str = "gemini-4-carbon",
     portfolio_context: Optional[Dict[str, Any]] = None,
+    smart_trigger: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """
     Focused Veto Auditor + Portfolio Manager (TP / SL / ADD / HOLD) & Cost Saver:
-    - Mengirim kota yang sudah berada di Jendela Matang (Highest >=14:00 lokal,
-      Lowest >=18:00 lokal, atau Lock Matematis 24j) DAN memiliki bracket likuid.
-    - Jika ada posisi aktif di `portfolio_context`, turut mengirim data posisi aktif, open order,
-      PnL sementara/kumulatif, dan telemetri METAR+ECMWF/GFS terbaru kota posisi tersebut agar
-      Gemini 4 Carbon bisa bertindak seperti trader manusia (HOLD / TAKE_PROFIT / STOP_LOSS / ADD_POSITION).
-    - Jika 0 kandidat matang DAN tidak ada posisi aktif yang perlu diaudit, LEWATI Gemini (hemat 100% kuota!).
+    - Mode Default (`smart_trigger=False`): mengirim seluruh kota yang berada di Jendela Matang
+      (Highest >=14:00 lokal, Lowest >=18:00 lokal, atau Lock Matematis 24j) DAN memiliki bracket likuid.
+    - Mode Smart Pre-Trigger (`smart_trigger=True`, hemat ~90% kuota API): HANYA memanggil Gemini jika
+      detektor deterministik menemukan kandidat potensial (`high_prob_bets > 0`) ATAU posisi aktif
+      memerlukan audit (pergerakan signifikan / jadwal periodik).
     """
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         return None
 
-    bet_slugs = {b.get("slug") for b in (dataset.get("high_prob_bets") or [])}
+    high_prob_bets = dataset.get("high_prob_bets") or []
+    bet_slugs = {b.get("slug") for b in high_prob_bets}
     mature_candidates = [
         e for e in sorted(dataset["events"], key=lambda e: e.get("hours_remaining", 99))
         if (e.get("is_mature_window") or e.get("slug") in bet_slugs) and _event_has_tradable_bracket(e)
@@ -1829,7 +1830,26 @@ def call_gemini_analyzer(
     active_positions = (portfolio_context or {}).get("active_positions") or []
     should_audit_positions = bool(active_positions) and bool((portfolio_context or {}).get("should_audit_positions", True))
 
-    if not mature_candidates and not dataset.get("high_prob_bets") and not should_audit_positions:
+    if smart_trigger and not high_prob_bets and not should_audit_positions:
+        return {
+            "model_used": f"{model} (Smart Pre-Trigger — Skip $0)",
+            "skipped_gemini": True,
+            "smart_trigger_skipped": True,
+            "mature_audited_count": 0,
+            "positions_audited_count": 0,
+            "summary_id": (
+                f"Smart Pre-Trigger Aktif (Hemat API): {len(mature_candidates)} kota matang dipantau, namun 0 kandidat lolos "
+                f"pra-saring deterministik 8-Gate & posisi aktif dalam kondisi tenang (Watchdog 30d tetap berjaga). "
+                f"Panggilan Gemini dilewati ($0 token) — saran saat ini: TAHAN MODAL."
+            ),
+            "top_picks": [],
+            "rejected_picks": [],
+            "position_actions": [],
+            "rejected_position_actions": [],
+            "guard_min_prob_pct": 98.5,
+        }
+
+    if not mature_candidates and not high_prob_bets and not should_audit_positions:
         return {
             "model_used": f"{model} (Hemat Kuota — Skip)",
             "skipped_gemini": True,
@@ -1847,11 +1867,17 @@ def call_gemini_analyzer(
             "guard_min_prob_pct": 98.5,
         }
 
+    # Di mode Smart Pre-Trigger, kirim hanya kota kandidat high_prob_bets (pangkas token input drastis!)
+    events_for_gemini = (
+        [e for e in mature_candidates if e.get("slug") in bet_slugs]
+        if smart_trigger else mature_candidates
+    )
+
     compact_payload: Dict[str, Any] = {
         "scanned_at_utc": dataset["scanned_at_utc"],
         "total_bankroll_usd": dataset["budget_usd"],
-        "pre_detected_high_prob": dataset["high_prob_bets"][:25],
-        "mature_candidates_only": [_slim_event_for_gemini(e) for e in mature_candidates[:25]],
+        "pre_detected_high_prob": high_prob_bets[:25],
+        "mature_candidates_only": [_slim_event_for_gemini(e) for e in events_for_gemini[:25]],
     }
     if portfolio_context:
         compact_payload["portfolio_live"] = {
@@ -1929,7 +1955,7 @@ def call_gemini_analyzer(
         "    }\n"
         "  ]\n"
         "}\n\n"
-        f"DATA LIVE ({len(mature_candidates[:25])} kota matang, {len(active_positions[:15])} posisi aktif):\n"
+        f"DATA LIVE ({len(events_for_gemini[:25])} kota matang, {len(active_positions[:15])} posisi aktif):\n"
         f"{json.dumps(compact_payload, ensure_ascii=False)}"
     )
 
@@ -1952,7 +1978,8 @@ def call_gemini_analyzer(
             parsed = json.loads(text)
             parsed["model_used"] = m_name
             parsed["skipped_gemini"] = False
-            parsed["mature_audited_count"] = len(mature_candidates[:25])
+            parsed["smart_trigger_used"] = bool(smart_trigger)
+            parsed["mature_audited_count"] = len(events_for_gemini[:25])
             parsed["positions_audited_count"] = len(active_positions[:15])
             parsed = validate_and_filter_gemini_picks(parsed, dataset, min_win_prob_pct=98.5)
             parsed = validate_position_actions(parsed, portfolio_context, dataset, min_win_prob_pct=98.5)

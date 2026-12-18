@@ -297,6 +297,12 @@
               <option value="0">OFF (Plafon Tetap)</option>
             </select>
           </label>
+          <label class="muted">Trigger Gemini:
+            <select id="sel-smart-trigger" title="Penuh = audit semua kota matang tiap siklus (default); Smart Pre-Trigger = panggil Gemini hanya saat ada kandidat deterministik / posisi berubah (hemat ~90% API)">
+              <option value="0" selected>Penuh (Default)</option>
+              <option value="1">Smart Pre-Trigger (Hemat ~90%)</option>
+            </select>
+          </label>
           <label class="muted">Maks Eksposur (%):
             <input id="inp-max-exp" type="number" min="10" max="95" step="5" value="80" style="width:64px" />
           </label>
@@ -1025,6 +1031,7 @@
         document.getElementById("sel-order-style").value = cfg.order_style || "limit_instant";
         document.getElementById("sel-auto-manage").value = cfg.auto_manage_positions !== false ? "1" : "0";
         document.getElementById("sel-auto-compound").value = isComp ? "1" : "0";
+        document.getElementById("sel-smart-trigger").value = cfg.smart_gemini_trigger ? "1" : "0";
         document.getElementById("inp-max-exp").value = cfg.max_exposure_pct || 80;
         document.getElementById("inp-max-daily").value = maxTxLim;
         document.getElementById("inp-interval-min").value = Math.round((cfg.scan_interval_sec || 300) / 60);
@@ -1230,6 +1237,7 @@
       const style = document.getElementById("sel-order-style").value;
       const autoManage = document.getElementById("sel-auto-manage").value === "1";
       const autoComp = document.getElementById("sel-auto-compound").value === "1";
+      const smartTrig = document.getElementById("sel-smart-trigger").value === "1";
       const maxExp = Number(document.getElementById("inp-max-exp").value || 80);
       const rawMaxTx = parseInt(document.getElementById("inp-max-daily").value, 10);
       const maxTx = isNaN(rawMaxTx) ? 0 : Math.max(0, rawMaxTx);
@@ -1242,6 +1250,7 @@
         order_style: style,
         auto_manage_positions: autoManage,
         auto_compounding: autoComp,
+        smart_gemini_trigger: smartTrig,
         max_exposure_pct: maxExp,
         max_daily_trades: maxTx,
         scan_interval_sec: Math.max(120, Math.round(intMin * 60)),
